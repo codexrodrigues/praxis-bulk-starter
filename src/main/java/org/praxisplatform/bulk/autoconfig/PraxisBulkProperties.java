@@ -30,8 +30,9 @@ public class PraxisBulkProperties {
     private Duration executionLeaseDuration = Duration.ofMinutes(5);
     private Duration proposalRetention = Duration.ofHours(24);
     private Duration executionRetention = Duration.ofDays(30);
-    private int maxConcurrentPerTenant = 10;
-    private int maxConcurrentGlobal = 50;
+    private Duration reconciliationRetention = Duration.ofDays(90);
+    private int maxConcurrentPerTenant = 4;
+    private int maxConcurrentGlobal = 12;
     private int maintenanceBatchSize = 500;
     private String instanceId = "";
     private boolean trustTenantHeaders = false;
@@ -91,8 +92,8 @@ public class PraxisBulkProperties {
 
     public Duration getProposalTtl() { return proposalTtl; }
     public void setProposalTtl(Duration proposalTtl) {
-        if (proposalTtl == null || proposalTtl.compareTo(Duration.ZERO) <= 0) {
-            throw new IllegalArgumentException("praxis.bulk.proposal-ttl must be > 0");
+        if (proposalTtl == null || proposalTtl.compareTo(Duration.ofMillis(1)) < 0) {
+            throw new IllegalArgumentException("praxis.bulk.proposal-ttl must be >= 1ms");
         }
         this.proposalTtl = proposalTtl;
     }
@@ -129,11 +130,29 @@ public class PraxisBulkProperties {
         this.executionRetention = executionRetention;
     }
 
+    public Duration getReconciliationRetention() { return reconciliationRetention; }
+    public void setReconciliationRetention(Duration reconciliationRetention) {
+        if (reconciliationRetention == null || reconciliationRetention.isNegative()) {
+            throw new IllegalArgumentException("praxis.bulk.reconciliation-retention must not be negative");
+        }
+        this.reconciliationRetention = reconciliationRetention;
+    }
+
     public int getMaxConcurrentPerTenant() { return maxConcurrentPerTenant; }
-    public void setMaxConcurrentPerTenant(int maxConcurrentPerTenant) { this.maxConcurrentPerTenant = maxConcurrentPerTenant; }
+    public void setMaxConcurrentPerTenant(int maxConcurrentPerTenant) {
+        if (maxConcurrentPerTenant < 0) {
+            throw new IllegalArgumentException("praxis.bulk.max-concurrent-per-tenant must be >= 0");
+        }
+        this.maxConcurrentPerTenant = maxConcurrentPerTenant;
+    }
 
     public int getMaxConcurrentGlobal() { return maxConcurrentGlobal; }
-    public void setMaxConcurrentGlobal(int maxConcurrentGlobal) { this.maxConcurrentGlobal = maxConcurrentGlobal; }
+    public void setMaxConcurrentGlobal(int maxConcurrentGlobal) {
+        if (maxConcurrentGlobal < 0) {
+            throw new IllegalArgumentException("praxis.bulk.max-concurrent-global must be >= 0");
+        }
+        this.maxConcurrentGlobal = maxConcurrentGlobal;
+    }
 
     public int getMaintenanceBatchSize() { return maintenanceBatchSize; }
     public void setMaintenanceBatchSize(int maintenanceBatchSize) {
@@ -144,7 +163,13 @@ public class PraxisBulkProperties {
     }
 
     public String getInstanceId() { return instanceId; }
-    public void setInstanceId(String instanceId) { this.instanceId = instanceId == null ? "" : instanceId.trim(); }
+    public void setInstanceId(String instanceId) {
+        String trimmed = instanceId == null ? "" : instanceId.trim();
+        if (trimmed.length() > 128) {
+            throw new IllegalArgumentException("praxis.bulk.instance-id must not exceed 128 characters");
+        }
+        this.instanceId = trimmed;
+    }
 
     public boolean isTrustTenantHeaders() { return trustTenantHeaders; }
     public void setTrustTenantHeaders(boolean trustTenantHeaders) { this.trustTenantHeaders = trustTenantHeaders; }
@@ -207,8 +232,8 @@ public class PraxisBulkProperties {
         }
         public Duration getProposalTtl() { return proposalTtl; }
         public void setProposalTtl(Duration proposalTtl) {
-            if (proposalTtl != null && proposalTtl.compareTo(Duration.ZERO) <= 0) {
-                throw new IllegalArgumentException("praxis.bulk.operations.*.proposal-ttl must be > 0");
+            if (proposalTtl != null && proposalTtl.compareTo(Duration.ofMillis(1)) < 0) {
+                throw new IllegalArgumentException("praxis.bulk.operations.*.proposal-ttl must be >= 1ms");
             }
             this.proposalTtl = proposalTtl;
         }
@@ -238,7 +263,7 @@ public class PraxisBulkProperties {
         private String driverClassName = "";
         private String schema = "";
         private String poolName = "praxis-bulk";
-        private int maximumPoolSize = 5;
+        private int maximumPoolSize = 10;
         private int minimumIdle = 0;
         private long connectionTimeoutMs = 10_000L;
         private long validationTimeoutMs = 5_000L;

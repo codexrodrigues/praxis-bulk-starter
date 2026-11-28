@@ -1,7 +1,5 @@
 package org.praxisplatform.bulk.engine;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,7 +49,6 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
     private final OpenApiDocumentService openApiDocuments;
     private final SchemaReferenceResolver schemaReferences;
     private final CanonicalCapabilityResolver capabilities;
-    private final ObjectMapper mapper;
     private final BulkResourceBindingResolver bindingResolver;
     private final BulkAuthorizationGuard authorizationGuard;
     private final PraxisBulkProperties properties;
@@ -62,7 +59,6 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
             OpenApiDocumentService openApiDocuments,
             SchemaReferenceResolver schemaReferences,
             CanonicalCapabilityResolver capabilities,
-            ObjectMapper mapper,
             BulkResourceBindingResolver bindingResolver,
             BulkAuthorizationGuard authorizationGuard,
             PraxisBulkProperties properties
@@ -72,7 +68,6 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
         this.openApiDocuments = Objects.requireNonNull(openApiDocuments, "openApiDocuments");
         this.schemaReferences = Objects.requireNonNull(schemaReferences, "schemaReferences");
         this.capabilities = Objects.requireNonNull(capabilities, "capabilities");
-        this.mapper = Objects.requireNonNull(mapper, "mapper");
         this.bindingResolver = Objects.requireNonNull(bindingResolver, "bindingResolver");
         this.authorizationGuard = Objects.requireNonNull(authorizationGuard, "authorizationGuard");
         this.properties = Objects.requireNonNull(properties, "properties");
@@ -144,7 +139,10 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
             try {
                 BulkExecutionContract bulk = buildContract(binding, action, scope);
                 if (bulk != null) {
-                    result.put(action.operation().operationId(), action.execution().withBulk(bulk));
+                    ActionExecutionContract baseExecution = action.execution() != null
+                            ? action.execution()
+                            : ActionExecutionContract.defaults(ActionScope.COLLECTION);
+                    result.put(action.operation().operationId(), baseExecution.withBulk(bulk));
                 }
             } catch (RuntimeException ex) {
                 log.debug("Skipping action bulk contract projection for {}: {}",
@@ -222,9 +220,9 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
         if (binding.mode() == BulkMode.DOMAIN_COMMAND) {
             var evalProjection = snapshot.resolveFilteredProjection(
                     evalRef, "request", schemaReferences, capabilities, null, null);
-            var resolvedSchema = evalProjection.evidence().has("schema")
-                    ? evalProjection.evidence().path("schema")
-                    : evalProjection.evidence().path("resolvedSchema");
+            var resolvedSchema = evalProjection.evidence().has("resolvedSchema")
+                    ? evalProjection.evidence().path("resolvedSchema")
+                    : evalProjection.evidence().path("schema");
             boolean hasParams = resolvedSchema.path("properties").has("parameters");
             if (hasParams) {
                 parametersPointer = "/properties/parameters";
@@ -272,6 +270,7 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
             CanonicalOpenApiGroupSnapshot snapshot,
             CanonicalOperationRef ref
     ) {
+        snapshot.requireNoRequestBody(ref);
         CanonicalSchemaRef resp = snapshot.resolveFilteredProjection(
                 ref, "response", schemaReferences, capabilities, null, null).reference();
         return new BulkExecutionContract.Operation(ref, null, resp);
@@ -342,36 +341,15 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
             ActionCollectionAtomicity atomicity,
             ActionDefinition action
     ) {
-        var override = properties.getOperations().get(operationId);
-        int ceiling = atomicity == ActionCollectionAtomicity.ATOMIC ? 50 : 200;
-        int configuredMaxTargets = (override != null && override.getMaxTargets() != null)
-                ? override.getMaxTargets()
-                : (atomicity == ActionCollectionAtomicity.ATOMIC
-                ? properties.getAtomicMaxTargets()
-                : properties.getDefaultMaxTargets());
-        int maxTargets = Math.max(1, Math.min(ceiling, configuredMaxTargets));
-        if (action != null
+        Integer actionMaxItems = (action != null
                 && action.execution() != null
-                && action.execution().selection() != null
-                && action.execution().selection().maxItems() != null
-                && action.execution().selection().maxItems() > 0) {
-            maxTargets = Math.max(1, Math.min(maxTargets, action.execution().selection().maxItems()));
-        }
-
-        int maxRequestBytes = (override != null && override.getMaxRequestBytes() != null)
-                ? override.getMaxRequestBytes()
-                : properties.getMaxRequestBytes();
-        maxRequestBytes = Math.max(1024, Math.min(8 * 1024 * 1024, maxRequestBytes));
-
-        Duration ttl = (override != null && override.getProposalTtl() != null)
-                ? override.getProposalTtl()
-                : properties.getProposalTtl();
-        long ttlMillis = Math.max(1_000L, Math.min(900_000L, ttl.toMillis()));
-
-        Duration deadline = (override != null && override.getUnitDeadline() != null)
-                ? override.getUnitDeadline()
-                : properties.getUnitDeadline();
-        long deadlineMillis = Math.max(100L, Math.min(5_000L, deadline.toMillis()));
+                && action.execution().selection() != null)
+                ? action.execution().selection().maxItems()
+                : null;
+        int maxTargets = BulkLimitsResolver.maxTargets(properties, operationId, atomicity, actionMaxItems);
+        int maxRequestBytes = BulkLimitsResolver.maxRequestBytes(properties, operationId);
+        long ttlMillis = BulkLimitsResolver.proposalTtl(properties, operationId).toMillis();
+        long deadlineMillis = BulkLimitsResolver.unitDeadline(properties, operationId).toMillis();
 
         return new BulkExecutionContract.Limits(maxTargets, maxRequestBytes, ttlMillis, deadlineMillis);
     }

@@ -17,6 +17,7 @@ import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.uischema.bulk.BulkExecutionStatus;
 import org.praxisplatform.uischema.bulk.BulkExecutionTotals;
+import org.praxisplatform.uischema.bulk.BulkItemStatus;
 import org.praxisplatform.uischema.bulk.BulkProposalItemResult;
 import org.praxisplatform.uischema.bulk.BulkProposalStatus;
 import org.praxisplatform.uischema.command.ResourceCommandErrorCategory;
@@ -271,7 +272,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
     }
 
     @Override
-    public void updateExecution(
+    public boolean updateExecution(
             UUID executionId,
             BulkExecutionStatus status,
             BulkExecutionTotals totals,
@@ -287,8 +288,12 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     || (current.status() != BulkExecutionStatus.QUEUED
                     && current.status() != BulkExecutionStatus.RUNNING
                     && current.status() != BulkExecutionStatus.CANCEL_REQUESTED)) {
-                return;
+                return false;
             }
+            Instant effectiveUpdatedAt = updatedAt.isBefore(current.createdAt()) ? current.createdAt() : updatedAt;
+            Instant effectiveTerminalAt = terminalAt != null && terminalAt.isBefore(current.createdAt())
+                    ? current.createdAt()
+                    : terminalAt;
             executions.put(executionId, new StoredBulkExecution(
                     current.executionId(),
                     current.proposalId(),
@@ -309,9 +314,49 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     totals,
                     diagnostics == null ? List.of() : List.copyOf(diagnostics),
                     current.createdAt(),
-                    updatedAt,
-                    terminalAt
+                    effectiveUpdatedAt,
+                    effectiveTerminalAt
             ));
+            return true;
+        }
+    }
+
+    @Override
+    public boolean syncReconciliationTotals(
+            UUID executionId,
+            BulkExecutionTotals totals,
+            Instant updatedAt
+    ) {
+        synchronized (lock) {
+            StoredBulkExecution current = executions.get(executionId);
+            if (current == null || current.status() != BulkExecutionStatus.RECONCILIATION_REQUIRED) {
+                return false;
+            }
+            Instant effectiveUpdatedAt = updatedAt.isBefore(current.createdAt()) ? current.createdAt() : updatedAt;
+            executions.put(executionId, new StoredBulkExecution(
+                    current.executionId(),
+                    current.proposalId(),
+                    current.tenantScope(),
+                    current.resourceKey(),
+                    current.operationId(),
+                    current.operationRef(),
+                    current.idempotencyKey(),
+                    current.mode(),
+                    current.executionMode(),
+                    current.atomicity(),
+                    current.status(),
+                    current.actor(),
+                    current.correlationId(),
+                    current.ownerInstanceId(),
+                    current.leaseExpiresAt(),
+                    current.batchJobExecutionId(),
+                    totals,
+                    current.diagnostics(),
+                    current.createdAt(),
+                    effectiveUpdatedAt,
+                    current.terminalAt()
+            ));
+            return true;
         }
     }
 
@@ -372,6 +417,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
             if (current.status() != BulkExecutionStatus.QUEUED && current.status() != BulkExecutionStatus.RUNNING) {
                 return false;
             }
+            Instant effectiveNow = now.isBefore(current.createdAt()) ? current.createdAt() : now;
             executions.put(executionId, new StoredBulkExecution(
                     current.executionId(),
                     current.proposalId(),
@@ -392,7 +438,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     current.totals(),
                     current.diagnostics(),
                     current.createdAt(),
-                    now,
+                    effectiveNow,
                     current.terminalAt()
             ));
             return true;
@@ -418,6 +464,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     && current.status() != BulkExecutionStatus.CANCEL_REQUESTED)) {
                 return false;
             }
+            Instant effectiveUpdatedAt = updatedAt.isBefore(current.createdAt()) ? current.createdAt() : updatedAt;
             executions.put(executionId, new StoredBulkExecution(
                     current.executionId(),
                     current.proposalId(),
@@ -438,7 +485,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     current.totals(),
                     current.diagnostics(),
                     current.createdAt(),
-                    updatedAt,
+                    effectiveUpdatedAt,
                     current.terminalAt()
             ));
             return true;
@@ -447,6 +494,9 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
 
     @Override
     public int reconcileExpiredLeases(Instant leaseCutoff, Instant now, int limit) {
+        if (limit <= 0) {
+            return 0;
+        }
         synchronized (lock) {
             int count = 0;
             for (var entry : executions.entrySet()) {
@@ -455,6 +505,9 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                         || current.status() == BulkExecutionStatus.CANCEL_REQUESTED)
                         && current.leaseExpiresAt() != null
                         && current.leaseExpiresAt().isBefore(leaseCutoff)) {
+                    Instant effectiveNow = now.isBefore(current.createdAt()) ? current.createdAt() : now;
+                    BulkExecutionTotals reconciledTotals = reconcileTotalsFromItems(
+                            entry.getKey(), current.totals(), executionItems.getOrDefault(entry.getKey(), List.of()));
                     entry.setValue(new StoredBulkExecution(
                             current.executionId(),
                             current.proposalId(),
@@ -472,7 +525,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                             current.ownerInstanceId(),
                             null,
                             current.batchJobExecutionId(),
-                            current.totals(),
+                            reconciledTotals,
                             List.of(new ResourceCommandMessage(
                                     ResourceCommandErrorCategory.UNAVAILABLE,
                                     "BULK_LEASE_EXPIRED",
@@ -480,7 +533,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                                     null,
                                     Map.of())),
                             current.createdAt(),
-                            now,
+                            effectiveNow,
                             null
                     ));
                     count++;
@@ -493,8 +546,44 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
         }
     }
 
+    private static BulkExecutionTotals reconcileTotalsFromItems(
+            UUID executionId,
+            BulkExecutionTotals existing,
+            List<StoredBulkExecutionItem> items
+    ) {
+        if (items == null || items.isEmpty()) {
+            return existing;
+        }
+        long confirmed = 0;
+        long unchanged = 0;
+        long denied = 0;
+        long invalid = 0;
+        long conflict = 0;
+        long notProcessed = 0;
+        long unknown = 0;
+        for (StoredBulkExecutionItem item : items) {
+            switch (item.status()) {
+                case CONFIRMED -> confirmed++;
+                case UNCHANGED -> unchanged++;
+                case DENIED -> denied++;
+                case INVALID -> invalid++;
+                case CONFLICT -> conflict++;
+                case NOT_PROCESSED -> notProcessed++;
+                case UNKNOWN -> unknown++;
+            }
+        }
+        long processed = confirmed + unchanged + denied + invalid + conflict + notProcessed + unknown;
+        long targetCount = Math.max(existing.targetCount(), processed);
+        long pending = Math.max(0L, targetCount - processed);
+        return new BulkExecutionTotals(
+                targetCount, pending, confirmed, unchanged, denied, invalid, conflict, notProcessed, unknown);
+    }
+
     @Override
     public int purgeTerminated(Instant terminalCutoff, int limit) {
+        if (limit <= 0) {
+            return 0;
+        }
         synchronized (lock) {
             List<UUID> toDelete = new ArrayList<>();
             for (StoredBulkExecution exec : executions.values()) {
@@ -506,14 +595,41 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                 }
             }
             for (UUID id : toDelete) {
-                StoredBulkExecution removed = executions.remove(id);
-                executionItems.remove(id);
-                if (removed != null) {
-                    executionByIdempotency.remove(new IdempotencyKey(
-                            removed.tenantScope(), removed.actor(), removed.operationId(), removed.idempotencyKey()));
-                }
+                deleteExecutionInternal(id);
             }
             return toDelete.size();
+        }
+    }
+
+    @Override
+    public int purgeStaleReconciliations(Instant reconciliationCutoff, int limit) {
+        if (limit <= 0) {
+            return 0;
+        }
+        synchronized (lock) {
+            List<UUID> toDelete = new ArrayList<>();
+            for (StoredBulkExecution exec : executions.values()) {
+                if (exec.status() == BulkExecutionStatus.RECONCILIATION_REQUIRED
+                        && exec.updatedAt().isBefore(reconciliationCutoff)) {
+                    toDelete.add(exec.executionId());
+                    if (toDelete.size() >= limit) {
+                        break;
+                    }
+                }
+            }
+            for (UUID id : toDelete) {
+                deleteExecutionInternal(id);
+            }
+            return toDelete.size();
+        }
+    }
+
+    private void deleteExecutionInternal(UUID id) {
+        StoredBulkExecution removed = executions.remove(id);
+        executionItems.remove(id);
+        if (removed != null) {
+            executionByIdempotency.remove(new IdempotencyKey(
+                    removed.tenantScope(), removed.actor(), removed.operationId(), removed.idempotencyKey()));
         }
     }
 }

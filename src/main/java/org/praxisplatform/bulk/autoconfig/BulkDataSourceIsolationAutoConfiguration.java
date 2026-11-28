@@ -219,25 +219,35 @@ public class BulkDataSourceIsolationAutoConfiguration {
 
         if (normalizeTarget(primaryUrl.trim()).equals(normalizeTarget(bulkUrl.trim()))
                 && Objects.equals(primaryUser, bulkUser)
-                && Objects.equals(primarySchema, bulkSchema)) {
+                && Objects.equals(normalizeSchema(primarySchema), normalizeSchema(bulkSchema))) {
             throw new IllegalStateException(
                     "praxis.bulk.datasource must target an isolated database, schema, or role distinct from spring.datasource.");
         }
     }
 
-    private static String extractSchemaHint(String jdbcUrl) {
+    static String extractSchemaHint(String jdbcUrl) {
         if (!StringUtils.hasText(jdbcUrl)) {
             return null;
         }
         Matcher pg = PG_SCHEMA_HINT.matcher(jdbcUrl);
         if (pg.find()) {
-            return trimToNull(pg.group(1));
+            String raw = trimToNull(pg.group(1));
+            if (raw == null) {
+                return null;
+            }
+            int comma = raw.indexOf(',');
+            return comma >= 0 ? trimToNull(raw.substring(0, comma)) : raw;
         }
         Matcher h2 = H2_SCHEMA_HINT.matcher(jdbcUrl);
         if (h2.find()) {
             return trimToNull(h2.group(1));
         }
         return null;
+    }
+
+    private static String normalizeSchema(String schema) {
+        String trimmed = trimToNull(schema);
+        return trimmed == null ? null : trimmed.toLowerCase(Locale.ROOT);
     }
 
     static String normalizeTarget(String jdbcUrl) {

@@ -6,11 +6,15 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Minimal ANSI/vendor SQL helper providing validated schema qualification and vendor detection.
  */
 public final class BulkSqlDialect {
+
+    private static final Logger log = LoggerFactory.getLogger(BulkSqlDialect.class);
 
     public enum Vendor {
         POSTGRESQL,
@@ -50,8 +54,10 @@ public final class BulkSqlDialect {
                     detected = Vendor.H2;
                 }
             }
-        } catch (SQLException ignored) {
-            // Fall back to portable SQL when metadata is unavailable at construction time.
+        } catch (SQLException ex) {
+            log.warn(
+                    "Unable to detect database vendor for bulk DataSource; falling back to GENERIC SQL dialect (FOR UPDATE SKIP LOCKED disabled): {}",
+                    ex.getMessage());
         }
         return new BulkSqlDialect(detected, schema);
     }

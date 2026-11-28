@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.praxisplatform.bulk.api.BulkOperationContext;
 import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
+import org.praxisplatform.bulk.spi.BulkAtomicCommandHandler;
 import org.praxisplatform.bulk.spi.BulkAuthorizationGuard;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
@@ -42,7 +43,9 @@ import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
 import org.praxisplatform.bulk.store.jdbc.JdbcBulkStore;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.annotation.BulkEditable;
+import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
+import org.praxisplatform.uischema.bulk.BulkDomainCommandAdapter;
 import org.praxisplatform.uischema.bulk.BulkDomainResourceAdapter;
 import org.praxisplatform.uischema.bulk.BulkEditableFields;
 import org.praxisplatform.uischema.bulk.BulkExecution;
@@ -124,6 +127,7 @@ class BulkJpaPersistenceTest {
     private JpaTransactionManager jpaTxManager;
     private DefaultBulkOperationEngine engine;
     private final AtomicBoolean bumpVersionConcurrentlyOnItem1 = new AtomicBoolean(false);
+    private final AtomicBoolean failAtomicHandlerAfterMutation = new AtomicBoolean(false);
 
     @BeforeEach
     void setUp() throws Exception {
@@ -201,7 +205,9 @@ class BulkJpaPersistenceTest {
             @Override
             public List<Long> selectBulkIdentities(
                     Map<String, Object> filter, Collection<Long> included, Collection<Long> excluded, int maxTargets) {
-                return included != null ? List.copyOf(included) : List.of(1L, 2L, 3L);
+                Set<Long> exSet = excluded == null ? Set.of() : Set.copyOf(excluded);
+                List<Long> source = included != null ? List.copyOf(included) : List.of(1L, 2L, 3L);
+                return source.stream().filter(id -> !exSet.contains(id)).limit(maxTargets).toList();
             }
 
             @Override
@@ -275,13 +281,46 @@ class BulkJpaPersistenceTest {
         DefaultBulkDiagnosticTranslator translator = new DefaultBulkDiagnosticTranslator();
         SpringSyncBulkExecutor executor = new SpringSyncBulkExecutor(
                 jpaTxManager, jdbcStore, jdbcStore, new BulkAuthorizationGuard() {}, translator, props);
+        BulkDomainCommandAdapter<Long> atomicApproveEval = new BulkDomainCommandAdapter<>() {
+            @Override
+            public BulkDomainResourceAdapter.Candidate evaluate(Long id, String expectedVersion, JsonNode parameters) {
+                BulkTestItemEntity entity = sharedEm.find(BulkTestItemEntity.class, id);
+                if (entity == null || !Long.toString(entity.getVersion()).equals(expectedVersion)) {
+                    throw ResourceVersionPreconditionException.stale();
+                }
+                return new BulkDomainResourceAdapter.Candidate(
+                        Long.toString(entity.getVersion()),
+                        mapper.createObjectNode().put("id", id),
+                        parameters);
+            }
+
+            @Override
+            public void execute(Long id, String expectedVersion, JsonNode evaluatedPlan) {
+                throw new AssertionError("ATOMIC handler must be invoked");
+            }
+        };
+        BulkAtomicCommandHandler<Long> atomicApproveHandler = (ctx, targets) -> {
+            for (var t : targets) {
+                BulkTestItemEntity entity = sharedEm.find(BulkTestItemEntity.class, t.domainId());
+                if (entity == null || !Long.toString(entity.getVersion()).equals(t.observedVersion())) {
+                    throw ResourceVersionPreconditionException.stale();
+                }
+                entity.setStatus(t.plan().path("targetStatus").asText("APPROVED"));
+            }
+            if (failAtomicHandlerAfterMutation.compareAndSet(true, false)) {
+                sharedEm.flush();
+                throw new IllegalStateException("Business invariant failed across batch");
+            }
+            return Map.of();
+        };
         @SuppressWarnings({"unchecked", "rawtypes"})
         BulkResourceBinding<Long, Map<String, Object>> binding = new BulkResourceBinding<>(
                 "hr.items",
                 adapter,
                 (BulkIdentityCodec) BulkIdentityCodecs.longs(),
                 editableFields,
-                Map.of());
+                Map.of("hr.items.jpa-approve-atomic", atomicApproveEval),
+                Map.of("hr.items.jpa-approve-atomic", atomicApproveHandler));
         engine = new DefaultBulkOperationEngine(
                 jdbcStore,
                 jdbcStore,
@@ -418,6 +457,83 @@ class BulkJpaPersistenceTest {
         var results = engine.getExecutionResults("hr.items", UUID.fromString(exec.executionId()), 10, null);
         assertThat(results.content().getFirst().diagnostics().getFirst().code()).isEqualTo("BULK_VERSION_CONFLICT");
         assertThat(statusInDb(1L)).isEqualTo("DRAFT");
+    }
+
+    @Test
+    void querySelectionWithRealJpaExcludesIdsRollsBackDryRunAndCommitsConfirmed() {
+        BulkOperationContext perItemCtx = context(BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM);
+
+        BulkProposal proposal = engine.evaluateUniform(
+                perItemCtx,
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.QUERY, null, Map.of("all", true), List.of("3")),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("APPROVED")))));
+        assertThat(proposal.status()).isEqualTo(BulkProposalStatus.READY);
+        assertThat(proposal.totals().targetCount()).isEqualTo(2);
+        assertThat(statusInDb(1L)).isEqualTo("DRAFT");
+        assertThat(statusInDb(2L)).isEqualTo("DRAFT");
+
+        BulkExecution exec = engine.confirm(perItemCtx, new BulkConfirmationRequest(proposal.proposalId()), "jpa-query-1");
+        assertThat(exec.status()).isEqualTo(BulkExecutionStatus.COMPLETED);
+        assertThat(exec.totals().confirmed()).isEqualTo(2);
+        assertThat(statusInDb(1L)).isEqualTo("APPROVED");
+        assertThat(statusInDb(2L)).isEqualTo("APPROVED");
+        assertThat(statusInDb(3L)).isEqualTo("DRAFT");
+        assertThat(versionInDb(1L)).isEqualTo(1L);
+        assertThat(versionInDb(2L)).isEqualTo(1L);
+        assertThat(versionInDb(3L)).isZero();
+    }
+
+    @Test
+    void atomicDomainCommandHandlerWithRealJpaCommitsAndRollsBackCleanly() {
+        BulkOperationContext atomicCmdCtx = new BulkOperationContext(
+                "hr.items",
+                "hr.items.jpa-approve-atomic",
+                new CanonicalOperationRef("hr", "hr.items.jpa-approve-atomic", "/api/items/actions/jpa-approve", "POST"),
+                BulkMode.DOMAIN_COMMAND,
+                ActionCollectionAtomicity.ATOMIC,
+                50,
+                "default",
+                "alice");
+
+        BulkProposal okProp = engine.evaluateDomainCommand(
+                atomicCmdCtx,
+                new BulkCommandEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                                List.of(new BulkTarget<>("1", "0"), new BulkTarget<>("2", "0")), null, null),
+                        Map.of("targetStatus", "BATCH_APPROVED")));
+        assertThat(okProp.status()).isEqualTo(BulkProposalStatus.READY);
+
+        BulkExecution okExec = engine.confirm(
+                atomicCmdCtx, new BulkConfirmationRequest(okProp.proposalId()), "jpa-atomic-cmd-ok");
+        assertThat(okExec.status()).isEqualTo(BulkExecutionStatus.COMPLETED);
+        assertThat(okExec.totals().confirmed()).isEqualTo(2);
+        assertThat(statusInDb(1L)).isEqualTo("BATCH_APPROVED");
+        assertThat(statusInDb(2L)).isEqualTo("BATCH_APPROVED");
+        assertThat(versionInDb(1L)).isEqualTo(1L);
+        assertThat(versionInDb(2L)).isEqualTo(1L);
+
+        // Now fail mid-batch after flush and verify Hibernate rolls back both 1L and 2L cleanly
+        BulkProposal failProp = engine.evaluateDomainCommand(
+                atomicCmdCtx,
+                new BulkCommandEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                                List.of(new BulkTarget<>("1", "1"), new BulkTarget<>("2", "1")), null, null),
+                        Map.of("targetStatus", "ROLLED_BACK_STATUS")));
+        failAtomicHandlerAfterMutation.set(true);
+
+        BulkExecution failExec = engine.confirm(
+                atomicCmdCtx, new BulkConfirmationRequest(failProp.proposalId()), "jpa-atomic-cmd-fail");
+        assertThat(failExec.status()).isEqualTo(BulkExecutionStatus.COMPLETED_WITH_ERRORS);
+        assertThat(failExec.totals().confirmed()).isZero();
+        assertThat(failExec.totals().notProcessed()).isEqualTo(2);
+        assertThat(statusInDb(1L)).isEqualTo("BATCH_APPROVED");
+        assertThat(statusInDb(2L)).isEqualTo("BATCH_APPROVED");
+        assertThat(versionInDb(1L)).isEqualTo(1L);
+        assertThat(versionInDb(2L)).isEqualTo(1L);
     }
 
     private BulkOperationContext context(BulkMode mode, ActionCollectionAtomicity atomicity) {

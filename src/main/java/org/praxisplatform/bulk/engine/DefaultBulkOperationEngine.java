@@ -40,6 +40,8 @@ import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.spi.BulkResourceBindingResolver;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
+import org.praxisplatform.rules.violation.PraxisRuleViolationException;
+import org.praxisplatform.rules.violation.SlotViolationDetail;
 import org.praxisplatform.uischema.bulk.BulkChangeOperator;
 import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
@@ -73,11 +75,20 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.util.ClassUtils;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 /**
  * Default Spring-native implementation of {@link BulkOperationEngine}.
  */
 public class DefaultBulkOperationEngine implements BulkOperationEngine {
+
+    private static final Class<?> SECURITY_ACCESS_DENIED =
+            loadOptionalClass("org.springframework.security.access.AccessDeniedException");
+    private static final boolean WEB_REQUEST_PRESENT = ClassUtils.isPresent(
+            "org.springframework.web.context.request.RequestContextHolder",
+            DefaultBulkOperationEngine.class.getClassLoader());
 
     private final BulkProposalStore proposalStore;
     private final BulkExecutionStore executionStore;
@@ -227,9 +238,15 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             throw BulkExecutionException.unavailable(
                     "Domain command requires an evaluation adapter for preview: " + context.operationId());
         }
-        JsonNode parametersNode = request.parameters() instanceof JsonNode node
-                ? node.deepCopy()
-                : mapper.valueToTree(request.parameters());
+        JsonNode parametersNode;
+        try {
+            parametersNode = request.parameters() instanceof JsonNode node
+                    ? node.deepCopy()
+                    : mapper.valueToTree(request.parameters());
+        } catch (IllegalArgumentException ex) {
+            throw BulkExecutionException.invalid(
+                    "BULK_PARAMETERS_INVALID", "Bulk command parameters could not be serialized.");
+        }
 
         return runEvaluation(
                 context,
@@ -429,7 +446,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                                 "BULK_TARGET_INVALID",
                                 "Target identity exceeds maximum wire length of 255 characters.");
                     }
-                    normalizedTargets.add(new NormalizedTarget<>(domainId, wire, null, true, null));
+                    normalizedTargets.add(new NormalizedTarget<>(domainId, wire, null, true));
                 }
             }
         } else {
@@ -442,6 +459,11 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             Set<ID> seenExplicit = new HashSet<>();
             for (int i = 0; i < selection.targets().size(); i++) {
                 BulkTarget<?> rawTarget = selection.targets().get(i);
+                if (rawTarget.expectedVersion() != null && rawTarget.expectedVersion().length() > 255) {
+                    throw BulkExecutionException.invalid(
+                            "BULK_VERSION_INVALID",
+                            "Target expectedVersion exceeds maximum length of 255 characters.");
+                }
                 Object wire = toWireIdentity(codec, rawTarget.id());
                 try {
                     ID domainId = codec.decode(wire);
@@ -457,7 +479,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                                 "Target identity exceeds maximum wire length of 255 characters.");
                     }
                     normalizedTargets.add(new NormalizedTarget<>(
-                            domainId, encoded, rawTarget.expectedVersion(), false, null));
+                            domainId, encoded, rawTarget.expectedVersion(), false));
                 } catch (BulkExecutionException ex) {
                     throw ex;
                 } catch (RuntimeException decodeEx) {
@@ -476,11 +498,6 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
 
         List<EvaluatedItem> results = new ArrayList<>(normalizedTargets.size());
         for (NormalizedTarget<ID> target : normalizedTargets) {
-            if (target.decodeError() != null) {
-                var translated = diagnosticTranslator.translate(context, target.decodeError());
-                results.add(EvaluatedItem.blocked(target.wireId(), target.expectedVersion(), List.of(translated.message())));
-                continue;
-            }
             boolean allowedInScope = (domainAllowedIds == null || domainAllowedIds.contains(target.domainId()))
                     && authorizationGuard.isTargetAllowed(context, target.domainId());
             if (!allowedInScope) {
@@ -507,13 +524,17 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                         domain,
                         binding.editableFields()
                 );
+                String observedVersion = nonNullString(candidate.observedVersion(), expectedVersion);
+                if (observedVersion != null && observedVersion.length() > 255) {
+                    throw new IllegalArgumentException("Observed version exceeds maximum length of 255 characters.");
+                }
                 results.add(EvaluatedItem.executable(
                         target.wireId(),
-                        nonNullString(candidate.observedVersion(), expectedVersion),
+                        observedVersion,
                         candidate.plan(),
                         candidate.facts()
                 ));
-            } catch (Throwable failure) {
+            } catch (Exception failure) {
                 var translated = diagnosticTranslator.translate(context, failure);
                 results.add(EvaluatedItem.blocked(
                         target.wireId(),
@@ -542,6 +563,11 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         List<ID> requestedIds = new ArrayList<>(items.size());
         Set<ID> seenIds = new HashSet<>();
         for (BulkItemChange<?> item : items) {
+            if (item.expectedVersion() != null && item.expectedVersion().length() > 255) {
+                throw BulkExecutionException.invalid(
+                        "BULK_VERSION_INVALID",
+                        "Target expectedVersion exceeds maximum length of 255 characters.");
+            }
             Object wire = toWireIdentity(codec, item.id());
             try {
                 ID domainId = codec.decode(wire);
@@ -557,7 +583,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                             "Target identity exceeds maximum wire length of 255 characters.");
                 }
                 normalized.add(new NormalizedItemChange<>(
-                        domainId, encoded, item.expectedVersion(), item.changes(), null));
+                        domainId, encoded, item.expectedVersion(), item.changes()));
             } catch (BulkExecutionException ex) {
                 throw ex;
             } catch (RuntimeException decodeEx) {
@@ -572,11 +598,6 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
 
         List<EvaluatedItem> results = new ArrayList<>(normalized.size());
         for (NormalizedItemChange<ID> item : normalized) {
-            if (item.decodeError() != null) {
-                var translated = diagnosticTranslator.translate(context, item.decodeError());
-                results.add(EvaluatedItem.blocked(item.wireId(), item.expectedVersion(), List.of(translated.message())));
-                continue;
-            }
             boolean allowedInScope = domainAllowedIds.contains(item.domainId())
                     && authorizationGuard.isTargetAllowed(context, item.domainId());
             if (!allowedInScope) {
@@ -600,13 +621,17 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                         ResourceMutationContext.bulkEvaluation(BulkMode.PER_ITEM_UPDATE, referenceInstant),
                         binding.editableFields()
                 );
+                String observedVersion = nonNullString(candidate.observedVersion(), item.expectedVersion());
+                if (observedVersion != null && observedVersion.length() > 255) {
+                    throw new IllegalArgumentException("Observed version exceeds maximum length of 255 characters.");
+                }
                 results.add(EvaluatedItem.executable(
                         item.wireId(),
-                        nonNullString(candidate.observedVersion(), item.expectedVersion()),
+                        observedVersion,
                         candidate.plan(),
                         candidate.facts()
                 ));
-            } catch (Throwable failure) {
+            } catch (Exception failure) {
                 var translated = diagnosticTranslator.translate(context, failure);
                 results.add(EvaluatedItem.blocked(
                         item.wireId(),
@@ -647,13 +672,22 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
 
         UUID proposalId = parseUuid(request.proposalId(), "proposalId");
         proposalStore.findProposal(context.tenantScope(), context.resourceKey(), proposalId)
-                .ifPresent(existingProposal -> authorizationGuard.checkConfirmAllowed(
-                        context.tenantScope(),
-                        context.resourceKey(),
-                        existingProposal.operationId(),
-                        existingProposal.actor(),
-                        context.actor()
-                ));
+                .ifPresent(existingProposal -> {
+                    authorizationGuard.checkConfirmAllowed(
+                            context.tenantScope(),
+                            context.resourceKey(),
+                            existingProposal.operationId(),
+                            existingProposal.actor(),
+                            context.actor()
+                    );
+                    if (existingProposal.operationId().equals(context.operationId())
+                            && (existingProposal.mode() != context.mode()
+                            || existingProposal.atomicity() != context.atomicity())) {
+                        throw BulkExecutionException.conflict(
+                                "BULK_PROPOSAL_CONTRACT_MISMATCH",
+                                "Bulk proposal mode or atomicity no longer matches the active operation contract.");
+                    }
+                });
 
         Instant now = Instant.now();
         Instant leaseExpiresAt = now.plus(properties.getExecutionLeaseDuration());
@@ -832,6 +866,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         StoredBulkProposal proposal = proposalStore.findProposal(tenantScope, resourceKey, proposalId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
                         "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found."));
+        authorizationGuard.checkReadAllowed(
+                tenantScope, resourceKey, proposal.operationId(), proposal.actor(), currentActor);
         int normalizedSize = normalizePageSize(size);
         Integer afterOrdinal = KeysetCursorCodec.decodeNullable(afterCursor);
         CursorPage<StoredBulkProposalItem> page = proposalStore.findProposalItems(
@@ -871,6 +907,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         StoredBulkExecution execution = executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
                         "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
+        authorizationGuard.checkReadAllowed(
+                tenantScope, resourceKey, execution.operationId(), execution.actor(), currentActor);
         int normalizedSize = normalizePageSize(size);
         Integer afterOrdinal = KeysetCursorCodec.decodeNullable(afterCursor);
         CursorPage<StoredBulkExecutionItem> page = executionStore.findExecutionItems(
@@ -925,6 +963,12 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         }
         requireExecutor(executionMode);
         int maxBytes = effectiveMaxRequestBytes(context);
+        long contentLength = currentHttpRequestContentLength();
+        if (contentLength > maxBytes) {
+            throw BulkExecutionException.invalid(
+                    "BULK_REQUEST_TOO_LARGE",
+                    "Bulk evaluation payload exceeds maximum bytes (" + maxBytes + ").");
+        }
         try {
             byte[] serialized = mapper.writeValueAsBytes(rawPayload);
             if (serialized.length > maxBytes) {
@@ -934,8 +978,10 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             }
         } catch (BulkExecutionException ex) {
             throw ex;
-        } catch (Exception ignored) {
-            // Structural payload will still be typed and validated normally.
+        } catch (Exception ex) {
+            throw BulkExecutionException.invalid(
+                    "BULK_PAYLOAD_INVALID",
+                    "Bulk evaluation payload could not be serialized.");
         }
     }
 
@@ -957,6 +1003,21 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         } catch (BulkExecutionException ex) {
             throw ex;
         } catch (RuntimeException ex) {
+            if (SECURITY_ACCESS_DENIED != null && findCauseOfType(ex, SECURITY_ACCESS_DENIED) != null) {
+                throw BulkExecutionException.forbidden("Not authorized to select targets for this bulk operation.");
+            }
+            PraxisRuleViolationException rules = findCauseOfType(ex, PraxisRuleViolationException.class);
+            if (rules != null) {
+                HttpStatus status = rules.getHttpStatus() == 409 ? HttpStatus.CONFLICT : HttpStatus.UNPROCESSABLE_ENTITY;
+                String code = "BULK_RULE_VIOLATION";
+                String message = "Domain rule rejected target selection.";
+                if (rules.getViolations() != null && !rules.getViolations().isEmpty()) {
+                    SlotViolationDetail first = rules.getViolations().getFirst();
+                    code = nonNullString(first.code(), code);
+                    message = nonNullString(first.messagePtBr(), message);
+                }
+                throw new BulkExecutionException(status, code, message, null, Map.of(), ex);
+            }
             if (hasCauseOfType(ex, TransactionTimedOutException.class)
                     || hasCauseOfType(ex, QueryTimeoutException.class)) {
                 throw new BulkExecutionException(
@@ -974,19 +1035,49 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         }
     }
 
-    private static boolean hasCauseOfType(Throwable error, Class<? extends Throwable> expected) {
+    private static boolean hasCauseOfType(Throwable error, Class<?> expected) {
+        return expected != null && findCauseOfType(error, expected) != null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T findCauseOfType(Throwable error, Class<T> expected) {
+        if (expected == null) {
+            return null;
+        }
         Throwable current = error;
         int depth = 0;
         while (current != null && depth++ < 32) {
             if (expected.isInstance(current)) {
-                return true;
+                return (T) current;
             }
             if (current.getCause() == current) {
                 break;
             }
             current = current.getCause();
         }
-        return false;
+        return null;
+    }
+
+    private static Class<?> loadOptionalClass(String name) {
+        try {
+            return Class.forName(name, false, DefaultBulkOperationEngine.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError missing) {
+            return null;
+        }
+    }
+
+    private static long currentHttpRequestContentLength() {
+        return WEB_REQUEST_PRESENT ? ServletContentLengthLookup.contentLength() : -1L;
+    }
+
+    private static final class ServletContentLengthLookup {
+        private static long contentLength() {
+            var attrs = RequestContextHolder.getRequestAttributes();
+            if (attrs instanceof ServletRequestAttributes servletAttrs) {
+                return servletAttrs.getRequest().getContentLengthLong();
+            }
+            return -1L;
+        }
     }
 
     private BulkExecutor requireExecutor(BulkExecutionMode executionMode) {
@@ -1051,28 +1142,18 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
     }
 
     private int effectiveMaxTargets(BulkOperationContext context) {
-        var override = properties.getOperations().get(context.operationId());
-        if (override != null && override.getMaxTargets() != null) {
-            return Math.min(override.getMaxTargets(), context.maxTargets());
-        }
-        int base = context.atomicity() == org.praxisplatform.uischema.action.ActionCollectionAtomicity.ATOMIC
-                ? properties.getAtomicMaxTargets()
-                : properties.getDefaultMaxTargets();
-        return Math.min(base, context.maxTargets());
+        return Math.min(
+                BulkLimitsResolver.maxTargets(properties, context.operationId(), context.atomicity()),
+                context.maxTargets()
+        );
     }
 
     private int effectiveMaxRequestBytes(BulkOperationContext context) {
-        var override = properties.getOperations().get(context.operationId());
-        return (override != null && override.getMaxRequestBytes() != null)
-                ? override.getMaxRequestBytes()
-                : properties.getMaxRequestBytes();
+        return BulkLimitsResolver.maxRequestBytes(properties, context.operationId());
     }
 
     private Duration effectiveProposalTtl(BulkOperationContext context) {
-        var override = properties.getOperations().get(context.operationId());
-        return (override != null && override.getProposalTtl() != null)
-                ? override.getProposalTtl()
-                : properties.getProposalTtl();
+        return BulkLimitsResolver.proposalTtl(properties, context.operationId());
     }
 
     private int normalizePageSize(int requested) {
@@ -1133,16 +1214,14 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             ID domainId,
             Object wireId,
             String expectedVersion,
-            boolean resolveVersionFromDomain,
-            Throwable decodeError
+            boolean resolveVersionFromDomain
     ) {}
 
     private record NormalizedItemChange<ID>(
             ID domainId,
             Object wireId,
             String expectedVersion,
-            List<BulkFieldChange> changes,
-            RuntimeException decodeError
+            List<BulkFieldChange> changes
     ) {}
 
     private record EvaluatedItem(

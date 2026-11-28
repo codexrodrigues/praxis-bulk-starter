@@ -228,11 +228,47 @@ class DefaultBulkCapabilityContractProviderTest {
                 docs,
                 schemaRefs,
                 capResolver,
-                mapper,
                 bindingResolver,
                 guard,
                 properties
         );
+    }
+
+    @Test
+    void projectsActionContractWhenExecutionContractIsNull() throws Exception {
+        try (AnnotationConfigWebApplicationContext ctx = webContext()) {
+            DefaultBulkCapabilityContractProvider provider = createProvider(
+                    ctx,
+                    new PraxisBulkProperties(),
+                    new BulkAuthorizationGuard() {}
+            );
+            ActionDefinition base = approveActionDefinition(50);
+            ActionDefinition nullExecAction = new ActionDefinition(
+                    base.id(),
+                    base.resourceKey(),
+                    base.resourcePath(),
+                    base.group(),
+                    base.scope(),
+                    base.title(),
+                    base.description(),
+                    base.operation(),
+                    base.requestSchema(),
+                    base.responseSchema(),
+                    base.order(),
+                    base.successMessage(),
+                    base.requiredAuthorities(),
+                    base.allowedStates(),
+                    base.tags(),
+                    null,
+                    null,
+                    null
+            );
+            Map<String, ActionExecutionContract> actions = provider.actionContracts(List.of(nullExecAction));
+            assertThat(actions).containsOnlyKeys("hr.items.bulk-approve");
+            assertThat(actions.get("hr.items.bulk-approve").bulk()).isNotNull();
+            assertThat(actions.get("hr.items.bulk-approve").bulk().parametersPointer())
+                    .isEqualTo("/properties/parameters");
+        }
     }
 
     private BulkEditableFields compiledEditableFields(ObjectMapper mapper) throws Exception {
@@ -333,6 +369,9 @@ class DefaultBulkCapabilityContractProviderTest {
                   }
                 }
                 """);
+        schemas.set("ApproveCommandEvalRequest", commandEvalSchema);
+        ObjectNode commandEvalRef = mapper.createObjectNode()
+                .put("$ref", "#/components/schemas/ApproveCommandEvalRequest");
         ObjectNode genericObject = mapper.createObjectNode().put("type", "object");
 
         addOp(paths, "/api/items/{id}", "put", "hr.items.update", putSchema);
@@ -345,7 +384,7 @@ class DefaultBulkCapabilityContractProviderTest {
         addOp(paths, "/api/items/bulk/executions/{executionId}", "get", "hr.items.bulk.execution", null);
         addOp(paths, "/api/items/bulk/executions/{executionId}/results", "get", "hr.items.bulk.execution-results", null);
         addOp(paths, "/api/items/bulk/executions/{executionId}/cancel", "post", "hr.items.bulk.cancel", null);
-        addOp(paths, "/api/items/actions/bulk-approve/evaluation", "post", "hr.items.bulk-approve.evaluate", commandEvalSchema);
+        addOp(paths, "/api/items/actions/bulk-approve/evaluation", "post", "hr.items.bulk-approve.evaluate", commandEvalRef);
         addOp(paths, "/api/items/actions/bulk-approve", "post", "hr.items.bulk-approve", genericObject);
         return root;
     }
@@ -467,7 +506,7 @@ class DefaultBulkCapabilityContractProviderTest {
         @Operation(operationId = "hr.items.bulk-approve")
         public ResponseEntity<RestApiResponse<BulkExecution>> confirmApprove(
                 @RequestBody BulkConfirmationRequest request,
-                @RequestHeader("Idempotency-Key") String idempotencyKey
+                @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey
         ) {
             return confirmBulkDomainCommand("approveSelected", request, idempotencyKey);
         }

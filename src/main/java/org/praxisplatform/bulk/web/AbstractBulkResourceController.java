@@ -135,7 +135,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     ) {
         return toResponse(BulkControllerSupport.getProposalResults(
                 this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
-                proposalId, size == null ? 0 : size, after));
+                proposalId, size, after));
     }
 
     @GetMapping("/bulk/executions/{executionId}")
@@ -156,7 +156,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     ) {
         return toResponse(BulkControllerSupport.getExecutionResults(
                 this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
-                executionId, size == null ? 0 : size, after));
+                executionId, size, after));
     }
 
     @PostMapping("/bulk/executions/{executionId}/cancel")

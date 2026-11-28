@@ -12,6 +12,7 @@ import org.praxisplatform.bulk.api.BulkOperationContext;
 import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
 import org.praxisplatform.rules.contract.RuleDecision;
 import org.praxisplatform.rules.violation.PraxisRuleViolationException;
+import org.praxisplatform.rules.violation.SlotViolationDetail;
 import org.praxisplatform.uischema.bulk.BulkItemStatus;
 import org.praxisplatform.uischema.command.ResourceCommandErrorCategory;
 import org.praxisplatform.uischema.command.ResourceCommandMessage;
@@ -125,7 +126,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.PERMISSION,
                             "BULK_TARGET_UNAVAILABLE",
-                            nonBlank(root.getMessage(), "Target is not authorized for this operation."),
+                            "Target is not authorized for this operation.",
                             null,
                             Map.of()
                     )
@@ -170,7 +171,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.VALIDATION,
                             "BULK_TARGET_INVALID",
-                            nonBlank(root.getMessage(), "Invalid bulk target input."),
+                            "Invalid bulk target input.",
                             null,
                             Map.of()
                     )
@@ -248,12 +249,19 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 : ResourceCommandErrorCategory.VALIDATION;
         if (rules.getViolations() != null && !rules.getViolations().isEmpty()) {
             var first = rules.getViolations().getFirst();
+            String joinedMessages = rules.getViolations().stream()
+                    .map(SlotViolationDetail::messagePtBr)
+                    .filter(msg -> msg != null && !msg.isBlank())
+                    .map(String::trim)
+                    .distinct()
+                    .limit(3)
+                    .collect(Collectors.joining("; "));
             return new TranslatedFailure(
                     status,
                     new ResourceCommandMessage(
                             category,
                             nonBlank(first.code(), "BULK_RULE_VIOLATION"),
-                            nonBlank(first.messagePtBr(), "Domain rule rejected the operation."),
+                            nonBlank(joinedMessages, "Domain rule rejected the operation."),
                             null,
                             Map.of()
                     )

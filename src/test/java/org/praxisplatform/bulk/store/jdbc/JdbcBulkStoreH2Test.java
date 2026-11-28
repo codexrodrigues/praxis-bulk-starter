@@ -1,6 +1,7 @@
 package org.praxisplatform.bulk.store.jdbc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -46,6 +47,7 @@ import org.praxisplatform.uischema.bulk.BulkProposalStatus;
 import org.praxisplatform.uischema.bulk.BulkProposalTotals;
 import org.praxisplatform.uischema.dto.CursorPage;
 import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
@@ -296,6 +298,59 @@ class JdbcBulkStoreH2Test {
         );
         StoredBulkExecution stillNeedsRecon = store.findExecution("tenant-a", "hr.items", execId).orElseThrow();
         assertThat(stillNeedsRecon.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+    }
+
+    @Test
+    void clockSkewItemTotalsReconciliationStaleReconcilePurgeAndNonRaceErrorPropagation() {
+        Instant t0 = Instant.parse("2026-10-02T10:00:00Z");
+        UUID propA = saveSampleProposal(t0);
+        UUID propB = saveSampleProposal(t0);
+
+        // 1. Non-race DataIntegrityViolationException (ownerInstanceId > 128 chars) must propagate instead of returning ProposalAlreadyConsumed
+        assertThatThrownBy(() -> store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", propA, "non-race-key",
+                "alice", null, "pod-".repeat(40), t0.plusSeconds(60), 10, 50, t0))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(store.findProposal("tenant-a", "hr.items", propA).orElseThrow().consumedAt()).isNull();
+
+        // 2. Negative clock skew on markCancelRequested, renewLease, reconcileExpiredLeases, syncReconciliationTotals
+        Reserved resA = (Reserved) store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", propA, "skew-a",
+                "alice", null, "pod-1", t0.plusSeconds(30), 10, 50, t0);
+        UUID execA = resA.execution().executionId();
+
+        store.recordItemResult(execA, new StoredBulkExecutionItem(
+                execA, 0, "42", WireIdType.INTEGER, BulkItemStatus.CONFIRMED, null, List.of(), t0.plusSeconds(1)));
+
+        Instant skewedNow = t0.minusSeconds(15);
+        assertThat(store.renewLease(execA, "pod-1", t0.plusSeconds(40), skewedNow)).isTrue();
+        assertThat(store.markCancelRequested("tenant-a", "hr.items", execA, skewedNow)).isTrue();
+        assertThat(store.findExecution("tenant-a", "hr.items", execA).orElseThrow().updatedAt()).isEqualTo(t0);
+
+        // Reconcile expired lease with negative clock skew AND reconcile totals from recorded item rows (1 confirmed, 1 pending)
+        int reconciled = store.reconcileExpiredLeases(t0.plusSeconds(60), skewedNow, 10);
+        assertThat(reconciled).isEqualTo(1);
+        StoredBulkExecution reconA = store.findExecution("tenant-a", "hr.items", execA).orElseThrow();
+        assertThat(reconA.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+        assertThat(reconA.updatedAt()).isEqualTo(t0);
+        assertThat(reconA.totals().confirmed()).isEqualTo(1);
+        assertThat(reconA.totals().pending()).isEqualTo(1);
+
+        // syncReconciliationTotals updates totals when in RECONCILIATION_REQUIRED and clamps updatedAt
+        assertThat(store.syncReconciliationTotals(
+                execA, new BulkExecutionTotals(2, 0, 1, 0, 0, 0, 0, 0, 1), skewedNow)).isTrue();
+        StoredBulkExecution synced = store.findExecution("tenant-a", "hr.items", execA).orElseThrow();
+        assertThat(synced.totals().unknown()).isEqualTo(1);
+
+        // Second execution remains active so purgeStaleReconciliations only purges old RECONCILIATION_REQUIRED rows
+        Reserved resB = (Reserved) store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", propB, "skew-b",
+                "alice", null, "pod-2", t0.plusSeconds(300), 10, 50, t0);
+        UUID execB = resB.execution().executionId();
+
+        assertThat(store.purgeStaleReconciliations(t0.plusSeconds(5), 10)).isEqualTo(1);
+        assertThat(store.findExecution("tenant-a", "hr.items", execA)).isEmpty();
+        assertThat(store.findExecution("tenant-a", "hr.items", execB)).isPresent();
     }
 
     private UUID saveSampleProposal(Instant now) {

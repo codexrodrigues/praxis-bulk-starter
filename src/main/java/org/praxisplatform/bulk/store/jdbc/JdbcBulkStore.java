@@ -10,7 +10,9 @@ import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -219,28 +221,51 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
 
     @Override
     public int purgeExpiredProposals(Instant unconsumedCutoff, Instant consumedCutoff, int limit) {
+        if (limit <= 0) {
+            return 0;
+        }
         Integer executed = txTemplate.execute(status -> {
-            String selectIds = "SELECT proposal_id FROM " + proposalTable
-                    + " WHERE (consumed_at IS NULL AND expires_at < :unconsumedCutoff)"
-                    + " OR (consumed_at IS NOT NULL AND consumed_at < :consumedCutoff) "
-                    + "ORDER BY proposal_id ASC "
+            int totalDeleted = 0;
+            String selectUnconsumed = "SELECT proposal_id FROM " + proposalTable
+                    + " WHERE consumed_at IS NULL AND expires_at < :unconsumedCutoff "
+                    + "ORDER BY expires_at ASC, proposal_id ASC "
                     + dialect.limitOffsetZeroClause("limit")
                     + skipLockedSuffix();
-            List<String> ids = jdbc.queryForList(
-                    selectIds,
+            List<String> unconsumedIds = jdbc.queryForList(
+                    selectUnconsumed,
                     new MapSqlParameterSource()
                             .addValue("unconsumedCutoff", toOffsetDateTime(unconsumedCutoff), Types.TIMESTAMP_WITH_TIMEZONE)
-                            .addValue("consumedCutoff", toOffsetDateTime(consumedCutoff), Types.TIMESTAMP_WITH_TIMEZONE)
                             .addValue("limit", limit),
                     String.class
             );
-            if (ids.isEmpty()) {
-                return 0;
+            if (!unconsumedIds.isEmpty()) {
+                totalDeleted += jdbc.update(
+                        "DELETE FROM " + proposalTable + " WHERE proposal_id IN (:ids)",
+                        new MapSqlParameterSource("ids", unconsumedIds)
+                );
             }
-            return jdbc.update(
-                    "DELETE FROM " + proposalTable + " WHERE proposal_id IN (:ids)",
-                    new MapSqlParameterSource("ids", ids)
-            );
+            int remaining = limit - totalDeleted;
+            if (remaining > 0) {
+                String selectConsumed = "SELECT proposal_id FROM " + proposalTable
+                        + " WHERE consumed_at IS NOT NULL AND consumed_at < :consumedCutoff "
+                        + "ORDER BY consumed_at ASC, proposal_id ASC "
+                        + dialect.limitOffsetZeroClause("limit")
+                        + skipLockedSuffix();
+                List<String> consumedIds = jdbc.queryForList(
+                        selectConsumed,
+                        new MapSqlParameterSource()
+                                .addValue("consumedCutoff", toOffsetDateTime(consumedCutoff), Types.TIMESTAMP_WITH_TIMEZONE)
+                                .addValue("limit", remaining),
+                        String.class
+                );
+                if (!consumedIds.isEmpty()) {
+                    totalDeleted += jdbc.update(
+                            "DELETE FROM " + proposalTable + " WHERE proposal_id IN (:ids)",
+                            new MapSqlParameterSource("ids", consumedIds)
+                    );
+                }
+            }
+            return totalDeleted;
         });
         return executed == null ? 0 : executed;
     }
@@ -278,7 +303,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
         } catch (DataIntegrityViolationException race) {
             // Re-resolve cleanly in a fresh transaction so PostgreSQL aborted-tx errors never leak.
             return resolveAfterRaceConflict(
-                    tenantScope, resourceKey, actor, operationId, proposalId, idempotencyKey, now);
+                    tenantScope, resourceKey, actor, operationId, proposalId, idempotencyKey, race);
         }
     }
 
@@ -430,7 +455,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             String operationId,
             UUID proposalId,
             String idempotencyKey,
-            Instant now
+            DataIntegrityViolationException race
     ) {
         return txTemplate.execute(status -> {
             Optional<StoredBulkExecution> existingByKey =
@@ -446,7 +471,10 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                 return new ConfirmReservation.ProposalNotFound();
             }
             Instant consumedAt = proposal.get().consumedAt();
-            return new ConfirmReservation.ProposalAlreadyConsumed(consumedAt != null ? consumedAt : now);
+            if (consumedAt != null) {
+                return new ConfirmReservation.ProposalAlreadyConsumed(consumedAt);
+            }
+            throw race;
         });
     }
 
@@ -539,7 +567,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
     }
 
     @Override
-    public void updateExecution(
+    public boolean updateExecution(
             UUID executionId,
             BulkExecutionStatus status,
             BulkExecutionTotals totals,
@@ -549,26 +577,49 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             Instant updatedAt,
             Instant terminalAt
     ) {
-        txTemplate.executeWithoutResult(txStatus -> {
+        Boolean updated = txTemplate.execute(txStatus -> {
+            String terminalExpr = terminalAt == null
+                    ? "NULL"
+                    : "CASE WHEN :terminalAt < created_at THEN created_at ELSE :terminalAt END";
             String sql = "UPDATE " + executionTable + " SET "
                     + "status = :status, totals_json = :totalsJson, diagnostics_json = :diagnosticsJson, "
                     + "batch_job_execution_id = :batchJobExecutionId, lease_expires_at = :leaseExpiresAt, "
-                    + "updated_at = :updatedAt, terminal_at = :terminalAt "
+                    + "updated_at = CASE WHEN :updatedAt < created_at THEN created_at ELSE :updatedAt END, "
+                    + "terminal_at = " + terminalExpr + " "
                     + "WHERE execution_id = :executionId "
                     + "AND status IN ('QUEUED', 'RUNNING', 'CANCEL_REQUESTED')";
-            jdbc.update(
-                    sql,
-                    new MapSqlParameterSource()
-                            .addValue("status", status.name())
-                            .addValue("totalsJson", writeJson(totals))
-                            .addValue("diagnosticsJson", writeJson(diagnostics == null ? List.of() : diagnostics))
-                            .addValue("batchJobExecutionId", batchJobExecutionId, Types.BIGINT)
-                            .addValue("leaseExpiresAt", toOffsetDateTime(leaseExpiresAt), Types.TIMESTAMP_WITH_TIMEZONE)
-                            .addValue("updatedAt", toOffsetDateTime(updatedAt), Types.TIMESTAMP_WITH_TIMEZONE)
-                            .addValue("terminalAt", toOffsetDateTime(terminalAt), Types.TIMESTAMP_WITH_TIMEZONE)
-                            .addValue("executionId", executionId.toString())
-            );
+            MapSqlParameterSource params = new MapSqlParameterSource()
+                    .addValue("status", status.name())
+                    .addValue("totalsJson", writeJson(totals))
+                    .addValue("diagnosticsJson", writeJson(diagnostics == null ? List.of() : diagnostics))
+                    .addValue("batchJobExecutionId", batchJobExecutionId, Types.BIGINT)
+                    .addValue("leaseExpiresAt", toOffsetDateTime(leaseExpiresAt), Types.TIMESTAMP_WITH_TIMEZONE)
+                    .addValue("updatedAt", toOffsetDateTime(updatedAt), Types.TIMESTAMP_WITH_TIMEZONE)
+                    .addValue("executionId", executionId.toString());
+            if (terminalAt != null) {
+                params.addValue("terminalAt", toOffsetDateTime(terminalAt), Types.TIMESTAMP_WITH_TIMEZONE);
+            }
+            return jdbc.update(sql, params) > 0;
         });
+        return Boolean.TRUE.equals(updated);
+    }
+
+    @Override
+    public boolean syncReconciliationTotals(
+            UUID executionId,
+            BulkExecutionTotals totals,
+            Instant updatedAt
+    ) {
+        Boolean updated = txTemplate.execute(txStatus -> jdbc.update(
+                "UPDATE " + executionTable + " SET totals_json = :totalsJson, "
+                        + "updated_at = CASE WHEN :updatedAt < created_at THEN created_at ELSE :updatedAt END "
+                        + "WHERE execution_id = :executionId AND status = 'RECONCILIATION_REQUIRED'",
+                new MapSqlParameterSource()
+                        .addValue("totalsJson", writeJson(totals))
+                        .addValue("updatedAt", toOffsetDateTime(updatedAt), Types.TIMESTAMP_WITH_TIMEZONE)
+                        .addValue("executionId", executionId.toString())
+        ) > 0);
+        return Boolean.TRUE.equals(updated);
     }
 
     @Override
@@ -633,7 +684,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
     @Override
     public boolean markCancelRequested(String tenantScope, String resourceKey, UUID executionId, Instant now) {
         Integer updated = txTemplate.execute(status -> jdbc.update(
-                "UPDATE " + executionTable + " SET status = 'CANCEL_REQUESTED', updated_at = :now "
+                "UPDATE " + executionTable + " SET status = 'CANCEL_REQUESTED', "
+                        + "updated_at = CASE WHEN :now < created_at THEN created_at ELSE :now END "
                         + "WHERE tenant_scope = :tenantScope AND resource_key = :resourceKey "
                         + "AND execution_id = :executionId AND status IN ('QUEUED', 'RUNNING')",
                 new MapSqlParameterSource()
@@ -656,7 +708,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             return false;
         }
         Integer updated = txTemplate.execute(status -> jdbc.update(
-                "UPDATE " + executionTable + " SET lease_expires_at = :leaseExpiresAt, updated_at = :updatedAt "
+                "UPDATE " + executionTable + " SET lease_expires_at = :leaseExpiresAt, "
+                        + "updated_at = CASE WHEN :updatedAt < created_at THEN created_at ELSE :updatedAt END "
                         + "WHERE execution_id = :executionId "
                         + "AND owner_instance_id = :ownerInstanceId "
                         + "AND status IN ('QUEUED', 'RUNNING', 'CANCEL_REQUESTED')",
@@ -671,21 +724,24 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
 
     @Override
     public int reconcileExpiredLeases(Instant leaseCutoff, Instant now, int limit) {
+        if (limit <= 0) {
+            return 0;
+        }
         Integer updated = txTemplate.execute(status -> {
-            String selectIds = "SELECT execution_id FROM " + executionTable
+            String selectRows = "SELECT execution_id, totals_json FROM " + executionTable
                     + " WHERE status IN ('RUNNING', 'CANCEL_REQUESTED') "
                     + "AND lease_expires_at IS NOT NULL AND lease_expires_at < :leaseCutoff "
                     + "ORDER BY execution_id ASC "
                     + dialect.limitOffsetZeroClause("limit")
                     + skipLockedSuffix();
-            List<String> ids = jdbc.queryForList(
-                    selectIds,
+            List<Map.Entry<String, String>> rows = jdbc.query(
+                    selectRows,
                     new MapSqlParameterSource()
                             .addValue("leaseCutoff", toOffsetDateTime(leaseCutoff), Types.TIMESTAMP_WITH_TIMEZONE)
                             .addValue("limit", limit),
-                    String.class
+                    (rs, rowNum) -> Map.entry(rs.getString("execution_id"), rs.getString("totals_json"))
             );
-            if (ids.isEmpty()) {
+            if (rows.isEmpty()) {
                 return 0;
             }
             String diagJson = writeJson(List.of(new ResourceCommandMessage(
@@ -693,23 +749,66 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                     "BULK_LEASE_EXPIRED",
                     "Execution worker lease expired before completion; reconciliation required.",
                     null,
-                    java.util.Map.of()
+                    Map.of()
             )));
-            return jdbc.update(
-                    "UPDATE " + executionTable + " SET status = 'RECONCILIATION_REQUIRED', "
-                            + "lease_expires_at = NULL, updated_at = :now, diagnostics_json = :diagJson "
-                            + "WHERE execution_id IN (:ids) AND status IN ('RUNNING', 'CANCEL_REQUESTED')",
-                    new MapSqlParameterSource()
-                            .addValue("now", toOffsetDateTime(now), Types.TIMESTAMP_WITH_TIMEZONE)
-                            .addValue("diagJson", diagJson)
-                            .addValue("ids", ids)
-            );
+            String updateSql = "UPDATE " + executionTable + " SET status = 'RECONCILIATION_REQUIRED', "
+                    + "lease_expires_at = NULL, totals_json = :totalsJson, "
+                    + "updated_at = CASE WHEN :now < created_at THEN created_at ELSE :now END, "
+                    + "diagnostics_json = :diagJson "
+                    + "WHERE execution_id = :executionId AND status IN ('RUNNING', 'CANCEL_REQUESTED')";
+            int reconciledCount = 0;
+            for (var row : rows) {
+                BulkExecutionTotals reconciledTotals = reconcileTotalsFromItems(row.getKey(), row.getValue());
+                reconciledCount += jdbc.update(
+                        updateSql,
+                        new MapSqlParameterSource()
+                                .addValue("totalsJson", writeJson(reconciledTotals))
+                                .addValue("now", toOffsetDateTime(now), Types.TIMESTAMP_WITH_TIMEZONE)
+                                .addValue("diagJson", diagJson)
+                                .addValue("executionId", row.getKey())
+                );
+            }
+            return reconciledCount;
         });
         return updated == null ? 0 : updated;
     }
 
+    private BulkExecutionTotals reconcileTotalsFromItems(String executionId, String existingTotalsJson) {
+        BulkExecutionTotals existing = readJson(existingTotalsJson, BulkExecutionTotals.class);
+        Map<BulkItemStatus, Long> counts = new EnumMap<>(BulkItemStatus.class);
+        String sql = "SELECT status, COUNT(*) AS cnt FROM " + executionItemTable
+                + " WHERE execution_id = :executionId GROUP BY status";
+        jdbc.query(
+                sql,
+                new MapSqlParameterSource("executionId", executionId),
+                rs -> {
+                    BulkItemStatus itemStatus = BulkItemStatus.valueOf(rs.getString("status"));
+                    long count = rs.getLong("cnt");
+                    counts.merge(itemStatus, count, Long::sum);
+                }
+        );
+        if (counts.isEmpty()) {
+            return existing;
+        }
+        long confirmed = counts.getOrDefault(BulkItemStatus.CONFIRMED, 0L);
+        long unchanged = counts.getOrDefault(BulkItemStatus.UNCHANGED, 0L);
+        long denied = counts.getOrDefault(BulkItemStatus.DENIED, 0L);
+        long invalid = counts.getOrDefault(BulkItemStatus.INVALID, 0L);
+        long conflict = counts.getOrDefault(BulkItemStatus.CONFLICT, 0L);
+        long notProcessed = counts.getOrDefault(BulkItemStatus.NOT_PROCESSED, 0L);
+        long unknown = counts.getOrDefault(BulkItemStatus.UNKNOWN, 0L);
+        long processed = confirmed + unchanged + denied + invalid + conflict + notProcessed + unknown;
+        long targetCount = Math.max(existing.targetCount(), processed);
+        long pending = Math.max(0L, targetCount - processed);
+        return new BulkExecutionTotals(
+                targetCount, pending, confirmed, unchanged, denied, invalid, conflict, notProcessed, unknown);
+    }
+
     @Override
     public int purgeTerminated(Instant terminalCutoff, int limit) {
+        if (limit <= 0) {
+            return 0;
+        }
         Integer deleted = txTemplate.execute(status -> {
             String selectIds = "SELECT execution_id FROM " + executionTable
                     + " WHERE terminal_at IS NOT NULL AND terminal_at < :terminalCutoff "
@@ -720,6 +819,35 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                     selectIds,
                     new MapSqlParameterSource()
                             .addValue("terminalCutoff", toOffsetDateTime(terminalCutoff), Types.TIMESTAMP_WITH_TIMEZONE)
+                            .addValue("limit", limit),
+                    String.class
+            );
+            if (ids.isEmpty()) {
+                return 0;
+            }
+            return jdbc.update(
+                    "DELETE FROM " + executionTable + " WHERE execution_id IN (:ids)",
+                    new MapSqlParameterSource("ids", ids)
+            );
+        });
+        return deleted == null ? 0 : deleted;
+    }
+
+    @Override
+    public int purgeStaleReconciliations(Instant reconciliationCutoff, int limit) {
+        if (limit <= 0) {
+            return 0;
+        }
+        Integer deleted = txTemplate.execute(status -> {
+            String selectIds = "SELECT execution_id FROM " + executionTable
+                    + " WHERE status = 'RECONCILIATION_REQUIRED' AND updated_at < :cutoff "
+                    + "ORDER BY execution_id ASC "
+                    + dialect.limitOffsetZeroClause("limit")
+                    + skipLockedSuffix();
+            List<String> ids = jdbc.queryForList(
+                    selectIds,
+                    new MapSqlParameterSource()
+                            .addValue("cutoff", toOffsetDateTime(reconciliationCutoff), Types.TIMESTAMP_WITH_TIMEZONE)
                             .addValue("limit", limit),
                     String.class
             );

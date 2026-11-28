@@ -10,9 +10,11 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
+import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkOperationContext;
 import org.praxisplatform.bulk.api.BulkOperationEngine;
 import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
+import org.praxisplatform.bulk.engine.BulkLimitsResolver;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.action.ActionDefinition;
@@ -127,11 +129,12 @@ final class BulkControllerSupport {
             CanonicalOperationResolver bulkOperations,
             OpenApiDocumentService bulkOpenApiDocuments,
             UUID proposalId,
-            int size,
+            Integer size,
             String after
     ) {
+        int requestedSize = normalizeRequestedSize(size);
         CursorPage<BulkProposalItemResult<Object>> page =
-                engine.getProposalResults(bulkResourceKey(controller), proposalId, size, after);
+                engine.getProposalResults(bulkResourceKey(controller), proposalId, requestedSize, after);
         return resultsPayload(
                 controller,
                 bulkOperations,
@@ -160,11 +163,12 @@ final class BulkControllerSupport {
             CanonicalOperationResolver bulkOperations,
             OpenApiDocumentService bulkOpenApiDocuments,
             UUID executionId,
-            int size,
+            Integer size,
             String after
     ) {
+        int requestedSize = normalizeRequestedSize(size);
         CursorPage<BulkItemResult<Object>> page =
-                engine.getExecutionResults(bulkResourceKey(controller), executionId, size, after);
+                engine.getExecutionResults(bulkResourceKey(controller), executionId, requestedSize, after);
         return resultsPayload(
                 controller,
                 bulkOperations,
@@ -174,6 +178,16 @@ final class BulkControllerSupport {
                 Map.of("executionId", executionId),
                 after
         );
+    }
+
+    private static int normalizeRequestedSize(Integer size) {
+        if (size == null) {
+            return 0;
+        }
+        if (size < 1) {
+            throw BulkExecutionException.badRequest("BULK_INVALID_PAGE_SIZE", "Page size must be at least 1.");
+        }
+        return size;
     }
 
     static PayloadAndLinks<BulkExecution> cancelExecution(
@@ -405,11 +419,12 @@ final class BulkControllerSupport {
         String fallbackSuffix = variables.containsKey("proposalId")
                 ? "/bulk/proposals/{proposalId}/results"
                 : "/bulk/executions/{executionId}/results";
+        String normalizedAfter = (after == null || after.isBlank()) ? null : after.trim();
         Links resultLinks = withBulkLinkScope(bulkOpenApiDocuments, () -> {
             var op = resolveBulkReadOperations(
                     controller, bulkOperations, List.of(operationId), Map.of(operationId, fallbackSuffix)).get(operationId);
             var links = new ArrayList<Link>();
-            links.add(readLink(op, variables, "self", page.size(), after));
+            links.add(readLink(op, variables, "self", page.size(), normalizedAfter));
             if (page.next() != null) {
                 links.add(readLink(op, variables, "next", page.size(), page.next()));
             }
@@ -526,16 +541,6 @@ final class BulkControllerSupport {
             String operationId,
             ActionCollectionAtomicity atomicity
     ) {
-        int ceiling = atomicity == ActionCollectionAtomicity.ATOMIC ? 50 : 200;
-        if (properties == null) {
-            return ceiling;
-        }
-        var override = properties.getOperations().get(operationId);
-        int configured = (override != null && override.getMaxTargets() != null)
-                ? override.getMaxTargets()
-                : (atomicity == ActionCollectionAtomicity.ATOMIC
-                ? properties.getAtomicMaxTargets()
-                : properties.getDefaultMaxTargets());
-        return Math.max(1, Math.min(ceiling, configured));
+        return BulkLimitsResolver.maxTargets(properties, operationId, atomicity);
     }
 }

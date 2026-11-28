@@ -1,17 +1,18 @@
 package org.praxisplatform.bulk.engine;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.Objects;
+import java.util.function.IntSupplier;
+import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
 import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
-import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Maintenance operations for retention purging and stale lease reconciliation. */
 public class BulkMaintenanceService {
 
+    private static final int MAX_BATCHES_PER_CYCLE = 10;
     private static final Logger log = LoggerFactory.getLogger(BulkMaintenanceService.class);
 
     private final BulkProposalStore proposalStore;
@@ -57,28 +58,50 @@ public class BulkMaintenanceService {
         return reconciled;
     }
 
-    /** Executes lease reconciliation followed by expired proposal and execution purging. */
-    public MaintenanceSummary runMaintenanceCycle() {
-        int reconciled = 0;
-        int purgedProposals = 0;
-        int purgedExecutions = 0;
-        try {
-            reconciled = reconcileExpiredLeases();
-        } catch (RuntimeException ex) {
-            log.warn("Bulk lease reconciliation failed during maintenance cycle: {}", ex.getMessage());
+    public int purgeStaleReconciliations() {
+        Instant cutoff = Instant.now().minus(properties.getReconciliationRetention());
+        int purged = executionStore.purgeStaleReconciliations(cutoff, properties.getMaintenanceBatchSize());
+        if (purged > 0) {
+            log.debug("Purged {} stale RECONCILIATION_REQUIRED bulk executions", purged);
         }
-        try {
-            purgedProposals = purgeExpiredProposals();
-        } catch (RuntimeException ex) {
-            log.warn("Bulk proposal purge failed during maintenance cycle: {}", ex.getMessage());
-        }
-        try {
-            purgedExecutions = purgeTerminatedExecutions();
-        } catch (RuntimeException ex) {
-            log.warn("Bulk execution purge failed during maintenance cycle: {}", ex.getMessage());
-        }
-        return new MaintenanceSummary(reconciled, purgedProposals, purgedExecutions);
+        return purged;
     }
 
-    public record MaintenanceSummary(int reconciledLeases, int purgedProposals, int purgedExecutions) {}
+    /** Executes lease reconciliation followed by expired proposal, execution and stale reconciliation purging. */
+    public MaintenanceSummary runMaintenanceCycle() {
+        int batchSize = properties.getMaintenanceBatchSize();
+        int reconciled = drainStage("lease reconciliation", this::reconcileExpiredLeases, batchSize);
+        int purgedProposals = drainStage("proposal purge", this::purgeExpiredProposals, batchSize);
+        int purgedExecutions = drainStage("execution purge", this::purgeTerminatedExecutions, batchSize);
+        int purgedReconciliations = drainStage("stale reconciliation purge", this::purgeStaleReconciliations, batchSize);
+        return new MaintenanceSummary(reconciled, purgedProposals, purgedExecutions, purgedReconciliations);
+    }
+
+    private int drainStage(String stageName, IntSupplier step, int batchSize) {
+        int total = 0;
+        for (int batch = 0; batch < MAX_BATCHES_PER_CYCLE; batch++) {
+            try {
+                int processed = step.getAsInt();
+                total += processed;
+                if (processed < batchSize) {
+                    break;
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Bulk {} failed during maintenance cycle: {}", stageName, ex.getMessage());
+                break;
+            }
+        }
+        return total;
+    }
+
+    public record MaintenanceSummary(
+            int reconciledLeases,
+            int purgedProposals,
+            int purgedExecutions,
+            int purgedReconciliations
+    ) {
+        public MaintenanceSummary(int reconciledLeases, int purgedProposals, int purgedExecutions) {
+            this(reconciledLeases, purgedProposals, purgedExecutions, 0);
+        }
+    }
 }

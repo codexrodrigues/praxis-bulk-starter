@@ -73,7 +73,7 @@ public interface BulkExecutionStore {
 
     void appendItemResults(UUID executionId, List<StoredBulkExecutionItem> items);
 
-    void updateExecution(
+    boolean updateExecution(
             UUID executionId,
             BulkExecutionStatus status,
             BulkExecutionTotals totals,
@@ -83,6 +83,14 @@ public interface BulkExecutionStore {
             Instant updatedAt,
             Instant terminalAt
     );
+
+    default boolean syncReconciliationTotals(
+            UUID executionId,
+            BulkExecutionTotals totals,
+            Instant updatedAt
+    ) {
+        return false;
+    }
 
     Optional<StoredBulkExecution> findExecution(String tenantScope, String resourceKey, UUID executionId);
 
@@ -110,4 +118,8 @@ public interface BulkExecutionStore {
     int reconcileExpiredLeases(Instant leaseCutoff, Instant now, int limit);
 
     int purgeTerminated(Instant terminalCutoff, int limit);
+
+    default int purgeStaleReconciliations(Instant reconciliationCutoff, int limit) {
+        return 0;
+    }
 }

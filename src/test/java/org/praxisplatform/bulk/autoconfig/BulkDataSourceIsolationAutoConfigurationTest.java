@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.praxisplatform.bulk.api.BulkOperationEngine;
+import org.praxisplatform.bulk.engine.BulkMaintenanceService;
 import org.praxisplatform.bulk.engine.DefaultBulkCapabilityContractProvider;
 import org.praxisplatform.bulk.engine.SpringSyncBulkExecutor;
 import org.praxisplatform.bulk.model.StoredBulkProposal;
@@ -72,11 +73,18 @@ import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
@@ -379,6 +387,89 @@ class BulkDataSourceIsolationAutoConfigurationTest {
                 BulkDataSourceIsolationAutoConfiguration.verifyDistinctFromPrimary(
                         props.getDatasource(), props, sameSchemaEnv, props.getDatasource().getUrl()))
                 .isInstanceOf(IllegalStateException.class);
+
+        // Case-insensitive schema comparison + comma-separated search_path list
+        var upperCaseSameEnv = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("spring.datasource.url", "jdbc:postgresql://db:5432/erp?currentSchema=PRAXIS_BULK,public")
+                .withProperty("spring.datasource.username", "erp");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                BulkDataSourceIsolationAutoConfiguration.verifyDistinctFromPrimary(
+                        props.getDatasource(), props, upperCaseSameEnv, props.getDatasource().getUrl()))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThat(BulkDataSourceIsolationAutoConfiguration.extractSchemaHint(
+                "jdbc:postgresql://db:5432/erp?currentSchema=praxis_bulk,public")).isEqualTo("praxis_bulk");
+        String effectiveFromUrlHint = ReflectionTestUtils.invokeMethod(
+                PraxisBulkAutoConfiguration.class, "resolveEffectiveSchema", props);
+        assertThat(effectiveFromUrlHint).isEqualTo("praxis_bulk");
+    }
+
+    @Test
+    void disabledBulkAutoConfigurationBootsCleanlyFailsClosedAndNormalizesLongActors() {
+        new WebApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        WebMvcAutoConfiguration.class,
+                        JacksonAutoConfiguration.class,
+                        OpenApiUiSchemaAutoConfiguration.class,
+                        BulkDataSourceIsolationAutoConfiguration.class,
+                        PraxisBulkAutoConfiguration.class
+                ))
+                .withUserConfiguration(MetadataIntegrationTestConfig.class, AutoConfigItemsController.class)
+                .withPropertyValues("praxis.bulk.enabled=false")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(BulkOperationEngine.class);
+                    assertThat(context).doesNotHaveBean(DataSource.class);
+                    assertThat(context).doesNotHaveBean(JdbcBulkStore.class);
+                    assertThat(context).doesNotHaveBean(BulkMaintenanceService.class);
+                    assertThat(context).doesNotHaveBean(PraxisBulkAutoConfiguration.BulkFlywayMigrationResult.class);
+
+                    CapabilityService capabilities = context.getBean(CapabilityService.class);
+                    var snapshot = capabilities.collectionCapabilities("hr.items", "/api/items");
+                    assertThat(snapshot.operations()).doesNotContainKeys("bulk-update", "bulk-update-items");
+
+                    ActionCatalogService actions = context.getBean(ActionCatalogService.class);
+                    var collectionActions = actions.findCollectionActions("hr.items");
+                    assertThat(collectionActions.actions().getFirst().execution().bulk()).isNull();
+
+                    MockMvc mvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    mvc.perform(MockMvcRequestBuilders.post("/api/items/bulk/update/evaluation")
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .content("""
+                                            {
+                                              "executionMode": "SYNC",
+                                              "selection": { "mode": "EXPLICIT", "targets": [ { "id": "1", "expectedVersion": "v1" } ] },
+                                              "changes": [ { "field": "status", "operator": "SET", "value": "OK" } ]
+                                            }
+                                            """))
+                            .andExpect(MockMvcResultMatchers.status().isServiceUnavailable())
+                            .andExpect(MockMvcResultMatchers.jsonPath("$.errors[0].code").value("BULK_UNAVAILABLE"));
+
+                    mvc.perform(MockMvcRequestBuilders.post("/api/items/bulk/update")
+                                    .header("Idempotency-Key", "k-disabled")
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .content("{\"proposalId\":\"" + UUID.randomUUID() + "\"}"))
+                            .andExpect(MockMvcResultMatchers.status().isServiceUnavailable())
+                            .andExpect(MockMvcResultMatchers.jsonPath("$.errors[0].code").value("BULK_UNAVAILABLE"));
+
+                    BulkTenantScopeResolver tenantResolver = context.getBean(BulkTenantScopeResolver.class);
+                    String prefix = "cn=enterprise-service-account-".repeat(6);
+                    String actorA = prefix + "-tenant-a";
+                    String actorB = prefix + "-tenant-b";
+                    try {
+                        SecurityContextHolder.getContext().setAuthentication(
+                                new UsernamePasswordAuthenticationToken(actorA, "N/A", List.of()));
+                        String normalizedA = tenantResolver.currentActor();
+                        SecurityContextHolder.getContext().setAuthentication(
+                                new UsernamePasswordAuthenticationToken(actorB, "N/A", List.of()));
+                        String normalizedB = tenantResolver.currentActor();
+                        assertThat(normalizedA).hasSize(160);
+                        assertThat(normalizedB).hasSize(160);
+                        assertThat(normalizedA).isNotEqualTo(normalizedB);
+                    } finally {
+                        SecurityContextHolder.clearContext();
+                    }
+                });
     }
 
     @Configuration
@@ -598,7 +689,7 @@ class BulkDataSourceIsolationAutoConfigurationTest {
         @Operation(operationId = "hr.items.bulk-approve")
         public ResponseEntity<RestApiResponse<BulkExecution>> confirmApprove(
                 @RequestBody BulkConfirmationRequest request,
-                @RequestHeader("Idempotency-Key") String idempotencyKey
+                @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey
         ) {
             return confirmBulkDomainCommand("approveSelected", request, idempotencyKey);
         }

@@ -3,6 +3,8 @@ package org.praxisplatform.bulk.web;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.uischema.rest.exceptionhandler.ErrorCategory;
 import org.praxisplatform.uischema.rest.response.CustomProblemDetail;
@@ -24,6 +26,10 @@ import org.springframework.web.context.request.WebRequest;
 @Order(Ordered.HIGHEST_PRECEDENCE + 20)
 public class BulkExceptionHandler {
 
+    private static final String PROBLEM_TYPE_BASE = "https://praxisplatform.org/probs/bulk/";
+    private static final Set<String> RESERVED_PROBLEM_KEYS = Set.of(
+            "type", "title", "status", "detail", "instance", "code", "target", "category", "correlationId");
+
     @ExceptionHandler(BulkExecutionException.class)
     public ResponseEntity<RestApiResponse<Object>> handleBulkExecutionException(
             BulkExecutionException ex,
@@ -38,11 +44,15 @@ public class BulkExceptionHandler {
         problem.setDetail(message);
         problem.setStatus(status);
         problem.setTitle(status.getReasonPhrase());
-        problem.setType(URI.create("https://praxisplatform.org/probs/bulk/" + ex.errorCode().toLowerCase()));
+        problem.setType(URI.create(PROBLEM_TYPE_BASE + sanitizeErrorCodeForUri(ex.errorCode())));
         problem.setCode(ex.errorCode());
         problem.setTarget(ex.target());
         problem.setCategory(mapCategory(status));
-        ex.metadata().forEach(problem::setProperty);
+        ex.metadata().forEach((key, value) -> {
+            if (key != null && !RESERVED_PROBLEM_KEYS.contains(key)) {
+                problem.setProperty(key, value);
+            }
+        });
 
         String correlationId = null;
         if (request instanceof ServletWebRequest servletRequest) {
@@ -84,6 +94,17 @@ public class BulkExceptionHandler {
             return null;
         }
         return trimmed.length() > 128 ? trimmed.substring(0, 128) : trimmed;
+    }
+
+    private static String sanitizeErrorCodeForUri(String errorCode) {
+        if (errorCode == null || errorCode.isBlank()) {
+            return "bulk_error";
+        }
+        String sanitized = errorCode.trim()
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9._-]+", "-")
+                .replaceAll("^-+|-+$", "");
+        return sanitized.isEmpty() ? "bulk_error" : sanitized;
     }
 
     private static ErrorCategory mapCategory(HttpStatus status) {

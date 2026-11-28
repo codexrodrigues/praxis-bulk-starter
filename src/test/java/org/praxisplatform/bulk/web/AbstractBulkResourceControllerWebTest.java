@@ -34,6 +34,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkOperationEngine;
 import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
 import org.praxisplatform.bulk.engine.DefaultBulkDiagnosticTranslator;
@@ -546,6 +547,41 @@ class AbstractBulkResourceControllerWebTest {
             assertThat(mapper.readTree(missingKeyRes.getResponse().getContentAsString())
                     .path("errors").get(0).path("correlationId").asText())
                     .isEqualTo(echoedCorr);
+
+            // 3. Invalid ?size=-5 or ?size=0 returns canonical 400 BULK_INVALID_PAGE_SIZE, and blank ?after= is omitted from self link
+            mockMvc.perform(get("/api/items/bulk/proposals/{id}/results", proposalId)
+                            .param("size", "-5"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errors[0].code").value("BULK_INVALID_PAGE_SIZE"));
+
+            MvcResult blankAfterRes = mockMvc.perform(get("/api/items/bulk/proposals/{id}/results", proposalId)
+                            .param("size", "1")
+                            .param("after", "   "))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$._links.self.href").value(containsString("size=1")))
+                    .andReturn();
+            String selfHref = mapper.readTree(blankAfterRes.getResponse().getContentAsString())
+                    .path("_links").path("self").path("href").asText();
+            assertThat(selfHref).doesNotContain("after=");
+
+            // 4. BulkExceptionHandler sanitizes errorCode URI segment and prevents metadata overwrite of canonical problem properties
+            BulkExceptionHandler handler = ctx.getBean(BulkExceptionHandler.class);
+            var req = new org.springframework.web.context.request.ServletWebRequest(
+                    new org.springframework.mock.web.MockHttpServletRequest("GET", "/api/items/bulk"));
+            var response = handler.handleBulkExecutionException(
+                    new BulkExecutionException(
+                            org.springframework.http.HttpStatus.CONFLICT,
+                            "MY ERROR?x#1",
+                            "Conflict details",
+                            null,
+                            Map.of("status", 999, "code", "HIJACKED", "safeKey", "ok"),
+                            null),
+                    req);
+            var problem = response.getBody().getErrors().getFirst();
+            assertThat(problem.getType().toString()).isEqualTo("https://praxisplatform.org/probs/bulk/my-error-x-1");
+            assertThat(problem.getCode()).isEqualTo("MY ERROR?x#1");
+            assertThat(problem.getStatus()).isEqualTo(409);
+            assertThat(problem.getProperties()).containsEntry("safeKey", "ok");
         } finally {
             fixture.properties.setDefaultPageSize(originalPageSize);
             fixture.properties.setDefaultMaxTargets(originalMaxTargets);
@@ -688,7 +724,7 @@ class AbstractBulkResourceControllerWebTest {
         @Operation(operationId = "hr.items.bulk-approve")
         public ResponseEntity<RestApiResponse<BulkExecution>> confirmApprove(
                 @RequestBody BulkConfirmationRequest request,
-                @RequestHeader("Idempotency-Key") String idempotencyKey
+                @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey
         ) {
             return confirmBulkDomainCommand("approveSelected", request, idempotencyKey);
         }

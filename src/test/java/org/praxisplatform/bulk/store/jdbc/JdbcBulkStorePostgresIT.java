@@ -205,7 +205,7 @@ class JdbcBulkStorePostgresIT {
         assertThat(leasedOut.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
         // Guard prevents late worker from overwriting RECONCILIATION_REQUIRED
         assertThat(store.renewLease(bobExecId, "pod-bob", t0.plusSeconds(500), t0.plusSeconds(410))).isFalse();
-        store.updateExecution(
+        assertThat(store.updateExecution(
                 bobExecId,
                 BulkExecutionStatus.COMPLETED,
                 new BulkExecutionTotals(2, 0, 2, 0, 0, 0, 0, 0, 0),
@@ -214,9 +214,36 @@ class JdbcBulkStorePostgresIT {
                 null,
                 t0.plusSeconds(420),
                 t0.plusSeconds(420)
-        );
+        )).isFalse();
         assertThat(store.findExecution("tenant-a", "hr.items", bobExecId).orElseThrow().status())
                 .isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+
+        // 6. Negative clock skew clamping, item-aware lease reconciliation, syncReconciliationTotals, and stale reconciliation purge
+        UUID skewProp = saveProposal(t0.plusSeconds(10));
+        Instant skewBase = t0.plusSeconds(10);
+        Reserved skewRes = (Reserved) store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", skewProp, "pg-skew-key",
+                "alice", "corr-skew", "pod-skew", skewBase.plusSeconds(30), 10, 50, skewBase);
+        UUID skewExecId = skewRes.execution().executionId();
+        store.recordItemResult(skewExecId, new StoredBulkExecutionItem(
+                skewExecId, 0, "101", WireIdType.INTEGER, BulkItemStatus.CONFIRMED, null, List.of(), skewBase.plusSeconds(1)));
+
+        Instant earlier = skewBase.minusSeconds(20);
+        assertThat(store.renewLease(skewExecId, "pod-skew", skewBase.plusSeconds(40), earlier)).isTrue();
+        assertThat(store.markCancelRequested("tenant-a", "hr.items", skewExecId, earlier)).isTrue();
+        assertThat(store.reconcileExpiredLeases(skewBase.plusSeconds(120), earlier, 10)).isEqualTo(1);
+
+        StoredBulkExecution reconSkew = store.findExecution("tenant-a", "hr.items", skewExecId).orElseThrow();
+        assertThat(reconSkew.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+        assertThat(reconSkew.updatedAt()).isEqualTo(skewBase);
+        assertThat(reconSkew.totals().confirmed()).isEqualTo(1);
+        assertThat(reconSkew.totals().pending()).isEqualTo(1);
+
+        assertThat(store.syncReconciliationTotals(
+                skewExecId, new BulkExecutionTotals(2, 0, 1, 0, 0, 0, 0, 0, 1), earlier)).isTrue();
+        assertThat(store.findExecution("tenant-a", "hr.items", skewExecId).orElseThrow().totals().unknown())
+                .isEqualTo(1);
+        assertThat(store.purgeStaleReconciliations(skewBase.plusSeconds(500), 10)).isEqualTo(3);
     }
 
     private UUID saveProposal(Instant now) {

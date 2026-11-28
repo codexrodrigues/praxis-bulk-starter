@@ -3,10 +3,15 @@ package org.praxisplatform.bulk.autoconfig;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -39,12 +44,21 @@ import org.praxisplatform.bulk.store.memory.InMemoryBulkStore;
 import org.praxisplatform.bulk.web.BulkExceptionHandler;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.bulk.BulkCapabilityContractProvider;
+import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
+import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
+import org.praxisplatform.uischema.bulk.BulkExecution;
 import org.praxisplatform.uischema.bulk.BulkExecutionMode;
 import org.praxisplatform.uischema.bulk.BulkExecutionStatus;
+import org.praxisplatform.uischema.bulk.BulkItemEvaluationRequest;
+import org.praxisplatform.uischema.bulk.BulkItemResult;
 import org.praxisplatform.uischema.bulk.BulkMode;
+import org.praxisplatform.uischema.bulk.BulkProposal;
+import org.praxisplatform.uischema.bulk.BulkProposalItemResult;
 import org.praxisplatform.uischema.bulk.BulkProposalStatus;
 import org.praxisplatform.uischema.bulk.BulkResourceOperationBindings;
+import org.praxisplatform.uischema.bulk.BulkUniformEvaluationRequest;
 import org.praxisplatform.uischema.capability.CanonicalCapabilityResolver;
+import org.praxisplatform.uischema.dto.CursorPage;
 import org.praxisplatform.uischema.openapi.CanonicalOperationResolver;
 import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
 import org.praxisplatform.uischema.schema.SchemaReferenceResolver;
@@ -62,8 +76,11 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Condition;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.DependsOn;
+import org.springframework.core.type.AnnotatedTypeMetadata;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.security.core.Authentication;
@@ -86,7 +103,6 @@ import org.springframework.web.context.request.ServletRequestAttributes;
         afterName = "org.praxisplatform.uischema.configuration.OpenApiUiSchemaAutoConfiguration"
 )
 @EnableConfigurationProperties(PraxisBulkProperties.class)
-@ConditionalOnProperty(prefix = "praxis.bulk", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class PraxisBulkAutoConfiguration {
 
     private static final Logger log = LoggerFactory.getLogger(PraxisBulkAutoConfiguration.class);
@@ -140,6 +156,7 @@ public class PraxisBulkAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
+    @Conditional(BulkEnabledCondition.class)
     @ConditionalOnProperty(prefix = "praxis.bulk", name = "store", havingValue = "memory")
     static class MemoryStoreConfiguration {
         @Bean
@@ -150,6 +167,7 @@ public class PraxisBulkAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
+    @Conditional(BulkEnabledCondition.class)
     @ConditionalOnBean(DataSource.class)
     @ConditionalOnProperty(prefix = "praxis.bulk", name = "store", havingValue = "jdbc", matchIfMissing = true)
     static class JdbcStoreConfiguration {
@@ -214,6 +232,7 @@ public class PraxisBulkAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
+    @Conditional(BulkEnabledCondition.class)
     @ConditionalOnClass(MeterRegistry.class)
     static class OptionalMicrometerConfiguration {
         @Bean
@@ -225,6 +244,7 @@ public class PraxisBulkAutoConfiguration {
     }
 
     @Bean
+    @Conditional(BulkEnabledCondition.class)
     @ConditionalOnMissingBean(name = "springSyncBulkExecutor")
     public SpringSyncBulkExecutor springSyncBulkExecutor(
             ListableBeanFactory beanFactory,
@@ -240,6 +260,7 @@ public class PraxisBulkAutoConfiguration {
     }
 
     @Bean
+    @Conditional(BulkEnabledCondition.class)
     @ConditionalOnMissingBean(BulkOperationEngine.class)
     public BulkOperationEngine bulkOperationEngine(
             BulkProposalStore proposalStore,
@@ -276,6 +297,14 @@ public class PraxisBulkAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnProperty(prefix = "praxis.bulk", name = "enabled", havingValue = "false")
+    @ConditionalOnMissingBean(BulkOperationEngine.class)
+    public BulkOperationEngine disabledBulkOperationEngine() {
+        return new DisabledBulkOperationEngine();
+    }
+
+    @Bean
+    @Conditional(BulkEnabledCondition.class)
     @ConditionalOnMissingBean
     public BulkMaintenanceService bulkMaintenanceService(
             BulkProposalStore proposalStore,
@@ -300,7 +329,6 @@ public class PraxisBulkAutoConfiguration {
             OpenApiDocumentService openApiDocuments,
             SchemaReferenceResolver schemaReferences,
             CanonicalCapabilityResolver capabilities,
-            ObjectMapper mapper,
             BulkResourceBindingResolver bindingResolver,
             BulkAuthorizationGuard authorizationGuard,
             PraxisBulkProperties properties
@@ -311,7 +339,6 @@ public class PraxisBulkAutoConfiguration {
                 openApiDocuments,
                 schemaReferences,
                 capabilities,
-                mapper,
                 bindingResolver,
                 authorizationGuard,
                 properties
@@ -326,6 +353,7 @@ public class PraxisBulkAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
+    @Conditional(BulkEnabledCondition.class)
     @ConditionalOnProperty(prefix = "praxis.bulk.maintenance", name = "schedule-enabled", havingValue = "true")
     static class MaintenanceSchedulerConfiguration {
         @Bean
@@ -431,9 +459,80 @@ public class PraxisBulkAutoConfiguration {
         if (StringUtils.hasText(properties.getSchema())) {
             return properties.getSchema();
         }
-        return StringUtils.hasText(properties.getDatasource().getSchema())
-                ? properties.getDatasource().getSchema()
-                : "";
+        if (StringUtils.hasText(properties.getDatasource().getSchema())) {
+            return properties.getDatasource().getSchema();
+        }
+        String hinted = BulkDataSourceIsolationAutoConfiguration.extractSchemaHint(properties.getDatasource().getUrl());
+        return hinted != null ? hinted : "";
+    }
+
+    static final class BulkEnabledCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            return context.getEnvironment().getProperty("praxis.bulk.enabled", Boolean.class, true);
+        }
+    }
+
+    private static final class DisabledBulkOperationEngine implements BulkOperationEngine {
+        @Override
+        public <F> BulkProposal evaluateUniform(
+                org.praxisplatform.bulk.api.BulkOperationContext context,
+                BulkUniformEvaluationRequest<?, F> request
+        ) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public BulkProposal evaluateItems(
+                org.praxisplatform.bulk.api.BulkOperationContext context,
+                BulkItemEvaluationRequest<?> request
+        ) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public <P, F> BulkProposal evaluateDomainCommand(
+                org.praxisplatform.bulk.api.BulkOperationContext context,
+                BulkCommandEvaluationRequest<P, ?, F> request
+        ) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public BulkExecution confirm(
+                org.praxisplatform.bulk.api.BulkOperationContext context,
+                BulkConfirmationRequest request,
+                String idempotencyKey
+        ) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public BulkProposal getProposal(String resourceKey, UUID proposalId) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public CursorPage<BulkProposalItemResult<Object>> getProposalResults(
+                String resourceKey, UUID proposalId, int size, String afterCursor) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public BulkExecution getExecution(String resourceKey, UUID executionId) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public CursorPage<BulkItemResult<Object>> getExecutionResults(
+                String resourceKey, UUID executionId, int size, String afterCursor) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public BulkExecution cancelExecution(String resourceKey, UUID executionId) {
+            throw BulkExecutionException.disabled();
+        }
     }
 
     public record BulkFlywayMigrationResult(int migrationsExecuted) {}
@@ -484,7 +583,15 @@ public class PraxisBulkAutoConfiguration {
             ScheduledExecutorService pool = this.executor;
             this.executor = null;
             if (pool != null) {
-                pool.shutdownNow();
+                pool.shutdown();
+                try {
+                    if (!pool.awaitTermination(5, TimeUnit.SECONDS)) {
+                        pool.shutdownNow();
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    pool.shutdownNow();
+                }
             }
         }
 
@@ -553,6 +660,41 @@ public class PraxisBulkAutoConfiguration {
             return "anonymous";
         }
 
+        static String normalizeActor(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return "anonymous";
+            }
+            StringBuilder cleaned = new StringBuilder(raw.length());
+            for (int i = 0; i < raw.length(); i++) {
+                char c = raw.charAt(i);
+                if (!Character.isISOControl(c)) {
+                    cleaned.append(c);
+                }
+            }
+            String trimmed = cleaned.toString().trim();
+            if (trimmed.isEmpty()) {
+                return "anonymous";
+            }
+            if (trimmed.length() <= 160) {
+                return trimmed;
+            }
+            String prefix = trimmed.substring(0, 127);
+            if (Character.isHighSurrogate(prefix.charAt(prefix.length() - 1))) {
+                prefix = prefix.substring(0, prefix.length() - 1);
+            }
+            return prefix + ":" + sha256HexPrefix32(trimmed);
+        }
+
+        private static String sha256HexPrefix32(String value) {
+            try {
+                byte[] digest = MessageDigest.getInstance("SHA-256")
+                        .digest(value.getBytes(StandardCharsets.UTF_8));
+                return HexFormat.of().formatHex(digest).substring(0, 32);
+            } catch (NoSuchAlgorithmException ex) {
+                throw new IllegalStateException("SHA-256 unavailable", ex);
+            }
+        }
+
         @Override
         public String currentCorrelationId() {
             if (webPresent) {
@@ -573,7 +715,7 @@ public class PraxisBulkAutoConfiguration {
         private static String currentActor() {
             Authentication auth = SecurityContextHolder.getContext().getAuthentication();
             if (auth != null && auth.isAuthenticated() && StringUtils.hasText(auth.getName())) {
-                return auth.getName().trim();
+                return DefaultBulkTenantScopeResolver.normalizeActor(auth.getName());
             }
             return "anonymous";
         }
