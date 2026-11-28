@@ -41,8 +41,11 @@ import org.praxisplatform.bulk.store.memory.InMemoryBulkStore;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.transaction.TransactionSystemException;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.praxisplatform.rules.contract.DecisionStage;
 import org.praxisplatform.rules.contract.RuleDecision;
 import org.praxisplatform.rules.violation.PraxisRuleViolationException;
@@ -1394,6 +1397,184 @@ class DefaultBulkOperationEngineUnitTest {
         assertThat(cancelExec.totals().notProcessed()).isEqualTo(3);
         assertThat(singleRecordCalls.get()).isEqualTo(1);
         assertThat(batchAppendCalls.get()).isEqualTo(1);
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void round4ContractReplayRequestBoundsPartialSyncAndMultiRuleSelect() throws Exception {
+        // 1. Consumed proposal preserves idempotent replay even when @BulkOperation atomicity changes after rolling deploy
+        Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        f.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+        BulkProposal consumedProp = f.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT, List.of(new BulkTarget<>("1", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("DONE")))
+                )
+        );
+        BulkExecution firstConfirm = f.engine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkConfirmationRequest(consumedProp.proposalId()),
+                "rolling-idem-1"
+        );
+        BulkExecution replayedAfterDeploy = f.engine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.ATOMIC),
+                new BulkConfirmationRequest(consumedProp.proposalId()),
+                "rolling-idem-1"
+        );
+        assertThat(replayedAfterDeploy.executionId()).isEqualTo(firstConfirm.executionId());
+        assertThat(replayedAfterDeploy.status()).isEqualTo(BulkExecutionStatus.COMPLETED);
+
+        // 2. Ambient unrelated HTTP Content-Length in RequestContextHolder does not cause false BULK_REQUEST_TOO_LARGE on programmatic call
+        f.properties.setMaxRequestBytes(2048);
+        MockHttpServletRequest hugeOuterRequest = new MockHttpServletRequest() {
+            @Override
+            public long getContentLengthLong() {
+                return 2_000_000L;
+            }
+        };
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(hugeOuterRequest));
+        try {
+            BulkProposal internalProp = f.engine.evaluateUniform(
+                    ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                    new BulkUniformEvaluationRequest<>(
+                            BulkExecutionMode.SYNC,
+                            new BulkSelection<>(BulkSelectionMode.EXPLICIT, List.of(new BulkTarget<>("1", "v2")), null, null),
+                            List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("REVIEW")))
+                    )
+            );
+            assertThat(internalProp.status()).isEqualTo(BulkProposalStatus.READY);
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+        }
+
+        // 3. persistPartialReconciliation falls back to syncReconciliationTotals when updateExecution returns false
+        InMemoryBulkStore baseCrashStore = new InMemoryBulkStore();
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger syncCalls = new AtomicInteger();
+        var racingStore = new org.praxisplatform.bulk.spi.BulkExecutionStore() {
+            @Override public ConfirmReservation reserveConfirmation(
+                    String t, String r, String o, UUID p, String k, String a, String c,
+                    String ow, Instant l, int mpt, int mg, Instant n) {
+                return baseCrashStore.reserveConfirmation(t, r, o, p, k, a, c, ow, l, mpt, mg, n);
+            }
+            @Override public long countActiveExecutions(String tenantScope) {
+                return baseCrashStore.countActiveExecutions(tenantScope);
+            }
+            @Override public void recordItemResult(UUID executionId, org.praxisplatform.bulk.model.StoredBulkExecutionItem item) {
+                if (calls.incrementAndGet() == 2) {
+                    baseCrashStore.reconcileExpiredLeases(Instant.now().plusSeconds(300), Instant.now().plusSeconds(300), 10);
+                    throw new IllegalStateException("Simulated post-commit crash after external lease reconciliation");
+                }
+                baseCrashStore.recordItemResult(executionId, item);
+            }
+            @Override public void appendItemResults(UUID executionId, List<org.praxisplatform.bulk.model.StoredBulkExecutionItem> items) {
+                baseCrashStore.appendItemResults(executionId, items);
+            }
+            @Override public boolean updateExecution(
+                    UUID id, BulkExecutionStatus s, BulkExecutionTotals tot,
+                    List<org.praxisplatform.uischema.command.ResourceCommandMessage> d,
+                    Long bj, Instant le, Instant up, Instant term) {
+                return baseCrashStore.updateExecution(id, s, tot, d, bj, le, up, term);
+            }
+            @Override public boolean syncReconciliationTotals(UUID id, BulkExecutionTotals tot, Instant up) {
+                syncCalls.incrementAndGet();
+                return baseCrashStore.syncReconciliationTotals(id, tot, up);
+            }
+            @Override public Optional<StoredBulkExecution> findExecution(String t, String r, UUID id) {
+                return baseCrashStore.findExecution(t, r, id);
+            }
+            @Override public boolean isCancelRequested(UUID id) {
+                return baseCrashStore.isCancelRequested(id);
+            }
+            @Override public org.praxisplatform.uischema.dto.CursorPage<org.praxisplatform.bulk.model.StoredBulkExecutionItem>
+                    findExecutionItems(String t, String r, UUID id, int sz, Integer a) {
+                return baseCrashStore.findExecutionItems(t, r, id, sz, a);
+            }
+            @Override public boolean markCancelRequested(String t, String r, UUID id, Instant n) {
+                return baseCrashStore.markCancelRequested(t, r, id, n);
+            }
+            @Override public int reconcileExpiredLeases(Instant lc, Instant n, int l) {
+                return baseCrashStore.reconcileExpiredLeases(lc, n, l);
+            }
+            @Override public int purgeTerminated(Instant tc, int l) {
+                return baseCrashStore.purgeTerminated(tc, l);
+            }
+        };
+
+        PraxisBulkProperties raceProps = new PraxisBulkProperties();
+        RecordingTxManager raceTx = new RecordingTxManager();
+        BulkDiagnosticTranslator raceTranslator = new DefaultBulkDiagnosticTranslator();
+        Fixture donor = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        donor.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+        donor.records.put(2L, new DomainRecord(2L, "v1", "DRAFT", 10));
+        SpringSyncBulkExecutor raceExec = new SpringSyncBulkExecutor(
+                raceTx, baseCrashStore, racingStore, new BulkAuthorizationGuard() {}, raceTranslator, raceProps);
+        BulkEditableFields raceEditable = sampleEditableFields();
+        DefaultBulkOperationEngine raceEngine = new DefaultBulkOperationEngine(
+                baseCrashStore,
+                racingStore,
+                key -> Optional.of(new BulkResourceBinding<>(
+                        "hr.items", donor.recordsAdapter(), (BulkIdentityCodec) BulkIdentityCodecs.longs(), raceEditable, Map.of(), Map.of())),
+                new BulkTenantScopeResolver() {
+                    @Override public String currentTenantScope() { return "default"; }
+                    @Override public String currentActor() { return "alice"; }
+                },
+                new BulkAuthorizationGuard() {},
+                new DefaultBulkIntentRedactor(mapper),
+                raceTranslator,
+                List.of(raceExec),
+                raceTx, raceProps, mapper, null, BulkMetricsRecorder.NOOP);
+
+        BulkProposal raceProp = raceEngine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                                List.of(new BulkTarget<>("1", "v1"), new BulkTarget<>("2", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("DONE")))
+                )
+        );
+        assertThatThrownBy(() -> raceEngine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkConfirmationRequest(raceProp.proposalId()),
+                "crash-race"
+        )).isInstanceOf(IllegalStateException.class);
+
+        UUID raceExecId = ((org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.IdempotentReplay)
+                baseCrashStore.reserveConfirmation(
+                        "default", "hr.items", "hr.items.bulk.update",
+                        UUID.fromString(raceProp.proposalId()), "crash-race",
+                        "alice", null, "pod", Instant.now().plusSeconds(60), 10, 50, Instant.now()))
+                .existingExecution().executionId();
+        StoredBulkExecution raceSynced = baseCrashStore.findExecution("default", "hr.items", raceExecId).orElseThrow();
+        assertThat(syncCalls.get()).isEqualTo(1);
+        assertThat(raceSynced.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+        assertThat(raceSynced.totals().confirmed()).isEqualTo(1);
+        assertThat(raceSynced.totals().unknown()).isEqualTo(1);
+        assertThat(raceSynced.totals().pending()).isZero();
+
+        // 4. selectIdentitiesSafely joins multiple distinct PraxisRuleViolationException messages
+        f.selectException = new PraxisRuleViolationException(List.of(
+                new SlotViolationDetail("RULE_1", "s1", "b1", null, DecisionStage.DOMAIN_DECISION,
+                        RuleDecision.DENY, "status", "Primeira regra bloqueou.", null),
+                new SlotViolationDetail("RULE_2", "s2", "b2", null, DecisionStage.DOMAIN_DECISION,
+                        RuleDecision.DENY, "orgao", "Segunda regra bloqueou.", null)
+        ));
+        assertThatThrownBy(() -> f.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT, List.of(new BulkTarget<>("1", "v2")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("OK")))
+                )
+        ))
+                .isInstanceOf(BulkExecutionException.class)
+                .satisfies(ex -> {
+                    assertThat(((BulkExecutionException) ex).errorCode()).isEqualTo("RULE_1");
+                    assertThat(ex.getMessage()).contains("Primeira regra bloqueou.").contains("Segunda regra bloqueou.");
+                });
     }
 
     private static UUID findSingleRunningExecutionId(InMemoryBulkStore store) {

@@ -507,7 +507,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                         && current.leaseExpiresAt().isBefore(leaseCutoff)) {
                     Instant effectiveNow = now.isBefore(current.createdAt()) ? current.createdAt() : now;
                     BulkExecutionTotals reconciledTotals = reconcileTotalsFromItems(
-                            entry.getKey(), current.totals(), executionItems.getOrDefault(entry.getKey(), List.of()));
+                            current.totals(), executionItems.getOrDefault(entry.getKey(), List.of()));
                     entry.setValue(new StoredBulkExecution(
                             current.executionId(),
                             current.proposalId(),
@@ -547,7 +547,6 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
     }
 
     private static BulkExecutionTotals reconcileTotalsFromItems(
-            UUID executionId,
             BulkExecutionTotals existing,
             List<StoredBulkExecutionItem> items
     ) {

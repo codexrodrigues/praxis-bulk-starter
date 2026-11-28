@@ -129,6 +129,7 @@ public class PraxisBulkAutoConfiguration {
     }
 
     @Bean
+    @Conditional(BulkEnabledCondition.class)
     @ConditionalOnMissingBean
     public BulkIntentRedactor bulkIntentRedactor(ObjectMapper mapper) {
         return new DefaultBulkIntentRedactor(mapper);
@@ -255,8 +256,16 @@ public class PraxisBulkAutoConfiguration {
             PraxisBulkProperties properties
     ) {
         PlatformTransactionManager hostTx = resolveHostTransactionManager(beanFactory);
+        boolean allowNestedLeaseRenewal = isIsolatedExecutionStore(beanFactory, executionStore, hostTx);
         return new SpringSyncBulkExecutor(
-                hostTx, proposalStore, executionStore, authorizationGuard, diagnosticTranslator, properties);
+                hostTx,
+                proposalStore,
+                executionStore,
+                authorizationGuard,
+                diagnosticTranslator,
+                properties,
+                allowNestedLeaseRenewal
+        );
     }
 
     @Bean
@@ -453,6 +462,33 @@ public class PraxisBulkAutoConfiguration {
             }
         }
         return new NoOpTransactionManager();
+    }
+
+    private static boolean isIsolatedExecutionStore(
+            ListableBeanFactory beanFactory,
+            BulkExecutionStore executionStore,
+            PlatformTransactionManager hostTx
+    ) {
+        if (!(executionStore instanceof JdbcBulkStore)) {
+            return true;
+        }
+        if (!beanFactory.containsBean("bulkDataSource")) {
+            return false;
+        }
+        DataSource bulkDs = beanFactory.getBean("bulkDataSource", DataSource.class);
+        if (hostTx instanceof DataSourceTransactionManager dtm && dtm.getDataSource() == bulkDs) {
+            return false;
+        }
+        boolean hasDistinctHostDataSource = false;
+        for (String dsName : beanFactory.getBeanNamesForType(DataSource.class, true, false)) {
+            if (!"bulkDataSource".equals(dsName)) {
+                if (beanFactory.getBean(dsName, DataSource.class) == bulkDs) {
+                    return false;
+                }
+                hasDistinctHostDataSource = true;
+            }
+        }
+        return hasDistinctHostDataSource || !(hostTx instanceof DataSourceTransactionManager);
     }
 
     private static String resolveEffectiveSchema(PraxisBulkProperties properties) {

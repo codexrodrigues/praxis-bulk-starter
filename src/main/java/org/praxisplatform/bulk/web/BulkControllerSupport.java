@@ -45,6 +45,8 @@ import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.hateoas.Link;
 import org.springframework.hateoas.Links;
 import org.springframework.util.ClassUtils;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
 /** Shared package-private dispatch, context resolution and HATEOAS helper for bulk controller bases. */
@@ -63,8 +65,10 @@ final class BulkControllerSupport {
             PraxisBulkProperties properties,
             BulkUniformEvaluationRequest<?, F> request
     ) {
+        requireEnabled(properties);
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, false, BulkMode.UNIFORM_UPDATE);
+        enforceHttpRequestSize(properties, context.operationId());
         return proposalPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.evaluateUniform(context, request));
     }
 
@@ -78,6 +82,7 @@ final class BulkControllerSupport {
             BulkConfirmationRequest request,
             String idempotencyKey
     ) {
+        requireEnabled(properties);
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, false, BulkMode.UNIFORM_UPDATE);
         return executionPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.confirm(context, request, idempotencyKey));
@@ -92,8 +97,10 @@ final class BulkControllerSupport {
             PraxisBulkProperties properties,
             BulkItemEvaluationRequest<?> request
     ) {
+        requireEnabled(properties);
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, true, BulkMode.PER_ITEM_UPDATE);
+        enforceHttpRequestSize(properties, context.operationId());
         return proposalPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.evaluateItems(context, request));
     }
 
@@ -107,6 +114,7 @@ final class BulkControllerSupport {
             BulkConfirmationRequest request,
             String idempotencyKey
     ) {
+        requireEnabled(properties);
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, true, BulkMode.PER_ITEM_UPDATE);
         return executionPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.confirm(context, request, idempotencyKey));
@@ -117,8 +125,10 @@ final class BulkControllerSupport {
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
             OpenApiDocumentService bulkOpenApiDocuments,
+            PraxisBulkProperties properties,
             UUID proposalId
     ) {
+        requireEnabled(properties);
         return proposalPayload(
                 controller, bulkOperations, bulkOpenApiDocuments, engine.getProposal(bulkResourceKey(controller), proposalId));
     }
@@ -128,10 +138,12 @@ final class BulkControllerSupport {
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
             OpenApiDocumentService bulkOpenApiDocuments,
+            PraxisBulkProperties properties,
             UUID proposalId,
             Integer size,
             String after
     ) {
+        requireEnabled(properties);
         int requestedSize = normalizeRequestedSize(size);
         CursorPage<BulkProposalItemResult<Object>> page =
                 engine.getProposalResults(bulkResourceKey(controller), proposalId, requestedSize, after);
@@ -151,8 +163,10 @@ final class BulkControllerSupport {
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
             OpenApiDocumentService bulkOpenApiDocuments,
+            PraxisBulkProperties properties,
             UUID executionId
     ) {
+        requireEnabled(properties);
         return executionPayload(
                 controller, bulkOperations, bulkOpenApiDocuments, engine.getExecution(bulkResourceKey(controller), executionId));
     }
@@ -162,10 +176,12 @@ final class BulkControllerSupport {
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
             OpenApiDocumentService bulkOpenApiDocuments,
+            PraxisBulkProperties properties,
             UUID executionId,
             Integer size,
             String after
     ) {
+        requireEnabled(properties);
         int requestedSize = normalizeRequestedSize(size);
         CursorPage<BulkItemResult<Object>> page =
                 engine.getExecutionResults(bulkResourceKey(controller), executionId, requestedSize, after);
@@ -195,8 +211,10 @@ final class BulkControllerSupport {
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
             OpenApiDocumentService bulkOpenApiDocuments,
+            PraxisBulkProperties properties,
             UUID executionId
     ) {
+        requireEnabled(properties);
         return executionPayload(
                 controller, bulkOperations, bulkOpenApiDocuments, engine.cancelExecution(bulkResourceKey(controller), executionId));
     }
@@ -212,8 +230,10 @@ final class BulkControllerSupport {
             String actionId,
             BulkCommandEvaluationRequest<P, ?, F> request
     ) {
+        requireEnabled(properties);
         BulkOperationContext context = commandContext(
                 controller, bulkActions, tenantResolver, properties, actionId);
+        enforceHttpRequestSize(properties, context.operationId());
         return proposalPayload(
                 controller, bulkOperations, bulkOpenApiDocuments, engine.evaluateDomainCommand(context, request));
     }
@@ -230,6 +250,7 @@ final class BulkControllerSupport {
             BulkConfirmationRequest request,
             String idempotencyKey
     ) {
+        requireEnabled(properties);
         BulkOperationContext context = commandContext(
                 controller, bulkActions, tenantResolver, properties, actionId);
         return executionPayload(
@@ -542,5 +563,24 @@ final class BulkControllerSupport {
             ActionCollectionAtomicity atomicity
     ) {
         return BulkLimitsResolver.maxTargets(properties, operationId, atomicity);
+    }
+
+    private static void requireEnabled(PraxisBulkProperties properties) {
+        if (properties != null && !properties.isEnabled()) {
+            throw BulkExecutionException.disabled();
+        }
+    }
+
+    private static void enforceHttpRequestSize(PraxisBulkProperties properties, String operationId) {
+        var attrs = RequestContextHolder.getRequestAttributes();
+        if (attrs instanceof ServletRequestAttributes servletAttrs) {
+            long contentLength = servletAttrs.getRequest().getContentLengthLong();
+            int maxBytes = BulkLimitsResolver.maxRequestBytes(properties, operationId);
+            if (contentLength > maxBytes) {
+                throw BulkExecutionException.invalid(
+                        "BULK_REQUEST_TOO_LARGE",
+                        "Bulk evaluation payload exceeds maximum bytes (" + maxBytes + ").");
+            }
+        }
     }
 }

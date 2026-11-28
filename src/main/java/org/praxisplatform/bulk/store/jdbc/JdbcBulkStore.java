@@ -5,12 +5,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -756,38 +758,61 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                     + "updated_at = CASE WHEN :now < created_at THEN created_at ELSE :now END, "
                     + "diagnostics_json = :diagJson "
                     + "WHERE execution_id = :executionId AND status IN ('RUNNING', 'CANCEL_REQUESTED')";
+            List<String> ids = rows.stream().map(Map.Entry::getKey).toList();
+            Map<String, Map<BulkItemStatus, Long>> countsByExecution = loadItemStatusCounts(ids);
+            MapSqlParameterSource[] batchParams = new MapSqlParameterSource[rows.size()];
+            OffsetDateTime nowTs = toOffsetDateTime(now);
+            for (int i = 0; i < rows.size(); i++) {
+                var row = rows.get(i);
+                BulkExecutionTotals reconciledTotals = reconcileTotalsFromItems(
+                        row.getValue(), countsByExecution.get(row.getKey()));
+                batchParams[i] = new MapSqlParameterSource()
+                        .addValue("totalsJson", writeJson(reconciledTotals))
+                        .addValue("now", nowTs, Types.TIMESTAMP_WITH_TIMEZONE)
+                        .addValue("diagJson", diagJson)
+                        .addValue("executionId", row.getKey());
+            }
+            int[] updateCounts = jdbc.batchUpdate(updateSql, batchParams);
             int reconciledCount = 0;
-            for (var row : rows) {
-                BulkExecutionTotals reconciledTotals = reconcileTotalsFromItems(row.getKey(), row.getValue());
-                reconciledCount += jdbc.update(
-                        updateSql,
-                        new MapSqlParameterSource()
-                                .addValue("totalsJson", writeJson(reconciledTotals))
-                                .addValue("now", toOffsetDateTime(now), Types.TIMESTAMP_WITH_TIMEZONE)
-                                .addValue("diagJson", diagJson)
-                                .addValue("executionId", row.getKey())
-                );
+            for (int updatedRow : updateCounts) {
+                if (updatedRow > 0) {
+                    reconciledCount += updatedRow;
+                } else if (updatedRow == Statement.SUCCESS_NO_INFO) {
+                    reconciledCount++;
+                }
             }
             return reconciledCount;
         });
         return updated == null ? 0 : updated;
     }
 
-    private BulkExecutionTotals reconcileTotalsFromItems(String executionId, String existingTotalsJson) {
-        BulkExecutionTotals existing = readJson(existingTotalsJson, BulkExecutionTotals.class);
-        Map<BulkItemStatus, Long> counts = new EnumMap<>(BulkItemStatus.class);
-        String sql = "SELECT status, COUNT(*) AS cnt FROM " + executionItemTable
-                + " WHERE execution_id = :executionId GROUP BY status";
+    private Map<String, Map<BulkItemStatus, Long>> loadItemStatusCounts(List<String> executionIds) {
+        Map<String, Map<BulkItemStatus, Long>> byExecution = new HashMap<>();
+        if (executionIds.isEmpty()) {
+            return byExecution;
+        }
+        String sql = "SELECT execution_id, status, COUNT(*) AS cnt FROM " + executionItemTable
+                + " WHERE execution_id IN (:ids) GROUP BY execution_id, status";
         jdbc.query(
                 sql,
-                new MapSqlParameterSource("executionId", executionId),
+                new MapSqlParameterSource("ids", executionIds),
                 rs -> {
+                    String executionId = rs.getString("execution_id");
                     BulkItemStatus itemStatus = BulkItemStatus.valueOf(rs.getString("status"));
                     long count = rs.getLong("cnt");
-                    counts.merge(itemStatus, count, Long::sum);
+                    byExecution.computeIfAbsent(executionId, ignored -> new EnumMap<>(BulkItemStatus.class))
+                            .merge(itemStatus, count, Long::sum);
                 }
         );
-        if (counts.isEmpty()) {
+        return byExecution;
+    }
+
+    private BulkExecutionTotals reconcileTotalsFromItems(
+            String existingTotalsJson,
+            Map<BulkItemStatus, Long> counts
+    ) {
+        BulkExecutionTotals existing = readJson(existingTotalsJson, BulkExecutionTotals.class);
+        if (counts == null || counts.isEmpty()) {
             return existing;
         }
         long confirmed = counts.getOrDefault(BulkItemStatus.CONFIRMED, 0L);

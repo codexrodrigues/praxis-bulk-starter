@@ -21,6 +21,7 @@ import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkExecutor;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
+import org.praxisplatform.bulk.store.jdbc.JdbcBulkStore;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.bulk.BulkDomainCommandAdapter;
 import org.praxisplatform.uischema.bulk.BulkExecution;
@@ -53,6 +54,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
     private final BulkAuthorizationGuard authorizationGuard;
     private final BulkDiagnosticTranslator diagnosticTranslator;
     private final PraxisBulkProperties properties;
+    private final boolean allowNestedLeaseRenewal;
 
     public SpringSyncBulkExecutor(
             PlatformTransactionManager hostTransactionManager,
@@ -62,12 +64,33 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             BulkDiagnosticTranslator diagnosticTranslator,
             PraxisBulkProperties properties
     ) {
+        this(
+                hostTransactionManager,
+                proposalStore,
+                executionStore,
+                authorizationGuard,
+                diagnosticTranslator,
+                properties,
+                !(executionStore instanceof JdbcBulkStore)
+        );
+    }
+
+    public SpringSyncBulkExecutor(
+            PlatformTransactionManager hostTransactionManager,
+            BulkProposalStore proposalStore,
+            BulkExecutionStore executionStore,
+            BulkAuthorizationGuard authorizationGuard,
+            BulkDiagnosticTranslator diagnosticTranslator,
+            PraxisBulkProperties properties,
+            boolean allowNestedLeaseRenewal
+    ) {
         this.hostTransactionManager = Objects.requireNonNull(hostTransactionManager, "hostTransactionManager");
         this.proposalStore = Objects.requireNonNull(proposalStore, "proposalStore");
         this.executionStore = Objects.requireNonNull(executionStore, "executionStore");
         this.authorizationGuard = Objects.requireNonNull(authorizationGuard, "authorizationGuard");
         this.diagnosticTranslator = Objects.requireNonNull(diagnosticTranslator, "diagnosticTranslator");
         this.properties = Objects.requireNonNull(properties, "properties");
+        this.allowNestedLeaseRenewal = allowNestedLeaseRenewal;
     }
 
     @Override
@@ -346,7 +369,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             if (updatedAt.isBefore(execution.createdAt())) {
                 updatedAt = execution.createdAt();
             }
-            executionStore.updateExecution(
+            boolean updated = executionStore.updateExecution(
                     execution.executionId(),
                     BulkExecutionStatus.RECONCILIATION_REQUIRED,
                     partialTotals,
@@ -362,6 +385,9 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     updatedAt,
                     null
             );
+            if (!updated) {
+                executionStore.syncReconciliationTotals(execution.executionId(), partialTotals, updatedAt);
+            }
         } catch (RuntimeException ignored) {
             // Preserve original exception when recovery update fails.
         }
@@ -376,9 +402,24 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
         Duration leaseDuration = properties.getExecutionLeaseDuration();
         int rawTimeout = Math.max(5, unitDeadlineSeconds(execution.operationId()) * Math.max(1, items.size()));
         long leaseSeconds = leaseDuration.toSeconds();
-        int timeoutSeconds = leaseSeconds > 5
-                ? Math.min(rawTimeout, (int) Math.min(Integer.MAX_VALUE, Math.max(5L, leaseSeconds - 2L)))
-                : rawTimeout;
+        int timeoutSeconds;
+        if (allowNestedLeaseRenewal) {
+            timeoutSeconds = leaseSeconds > 5
+                    ? Math.min(rawTimeout, (int) Math.min(Integer.MAX_VALUE, Math.max(5L, leaseSeconds - 2L)))
+                    : rawTimeout;
+        } else {
+            long sharedBudget = leaseSeconds > 5
+                    ? Math.max(5L, leaseSeconds / 2L)
+                    : Math.max(1L, leaseSeconds);
+            timeoutSeconds = (int) Math.min(rawTimeout, Math.min(Integer.MAX_VALUE, sharedBudget));
+            if (!renewLeaseBeforeCommit(execution, leaseDuration)) {
+                return executionStore.findExecution(
+                                execution.tenantScope(), execution.resourceKey(), execution.executionId())
+                        .map(StoredBulkExecution::toPublicExecution)
+                        .orElseThrow(() -> BulkExecutionException.conflict(
+                                "BULK_LEASE_LOST", "Bulk execution lost active ownership lease."));
+            }
+        }
         TransactionTemplate txTemplate = new TransactionTemplate(hostTransactionManager);
         txTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         txTemplate.setTimeout(timeoutSeconds);
@@ -442,7 +483,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                             }
                             perOrdinal.put(item.ordinal(), new ItemOutcome(itemStatus, List.of()));
                         }
-                        if (!renewLeaseBeforeCommit(execution, leaseDuration)) {
+                        if (allowNestedLeaseRenewal && !renewLeaseBeforeCommit(execution, leaseDuration)) {
                             status.setRollbackOnly();
                             return AtomicBatchResult.leaseLostResult();
                         }
@@ -467,7 +508,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                                     items, i, translated.itemStatus(), List.of(translated.message()));
                         }
                     }
-                    if (!renewLeaseBeforeCommit(execution, leaseDuration)) {
+                    if (allowNestedLeaseRenewal && !renewLeaseBeforeCommit(execution, leaseDuration)) {
                         status.setRollbackOnly();
                         return AtomicBatchResult.leaseLostResult();
                     }

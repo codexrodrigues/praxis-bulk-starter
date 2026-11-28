@@ -2,9 +2,7 @@ package org.praxisplatform.bulk.engine;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -17,6 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.praxisplatform.bulk.api.BulkExecutionCompletedEvent;
 import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkExecutionStartedEvent;
@@ -75,9 +74,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.util.ClassUtils;
-import org.springframework.web.context.request.RequestContextHolder;
-import org.springframework.web.context.request.ServletRequestAttributes;
 
 /**
  * Default Spring-native implementation of {@link BulkOperationEngine}.
@@ -86,9 +82,6 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
 
     private static final Class<?> SECURITY_ACCESS_DENIED =
             loadOptionalClass("org.springframework.security.access.AccessDeniedException");
-    private static final boolean WEB_REQUEST_PRESENT = ClassUtils.isPresent(
-            "org.springframework.web.context.request.RequestContextHolder",
-            DefaultBulkOperationEngine.class.getClassLoader());
 
     private final BulkProposalStore proposalStore;
     private final BulkExecutionStore executionStore;
@@ -680,7 +673,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                             existingProposal.actor(),
                             context.actor()
                     );
-                    if (existingProposal.operationId().equals(context.operationId())
+                    if (existingProposal.consumedAt() == null
+                            && existingProposal.operationId().equals(context.operationId())
                             && (existingProposal.mode() != context.mode()
                             || existingProposal.atomicity() != context.atomicity())) {
                         throw BulkExecutionException.conflict(
@@ -963,12 +957,6 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         }
         requireExecutor(executionMode);
         int maxBytes = effectiveMaxRequestBytes(context);
-        long contentLength = currentHttpRequestContentLength();
-        if (contentLength > maxBytes) {
-            throw BulkExecutionException.invalid(
-                    "BULK_REQUEST_TOO_LARGE",
-                    "Bulk evaluation payload exceeds maximum bytes (" + maxBytes + ").");
-        }
         try {
             byte[] serialized = mapper.writeValueAsBytes(rawPayload);
             if (serialized.length > maxBytes) {
@@ -1014,7 +1002,14 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 if (rules.getViolations() != null && !rules.getViolations().isEmpty()) {
                     SlotViolationDetail first = rules.getViolations().getFirst();
                     code = nonNullString(first.code(), code);
-                    message = nonNullString(first.messagePtBr(), message);
+                    String joined = rules.getViolations().stream()
+                            .map(SlotViolationDetail::messagePtBr)
+                            .filter(msg -> msg != null && !msg.isBlank())
+                            .map(String::trim)
+                            .distinct()
+                            .limit(3)
+                            .collect(Collectors.joining("; "));
+                    message = nonNullString(joined, message);
                 }
                 throw new BulkExecutionException(status, code, message, null, Map.of(), ex);
             }
@@ -1063,20 +1058,6 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             return Class.forName(name, false, DefaultBulkOperationEngine.class.getClassLoader());
         } catch (ClassNotFoundException | LinkageError missing) {
             return null;
-        }
-    }
-
-    private static long currentHttpRequestContentLength() {
-        return WEB_REQUEST_PRESENT ? ServletContentLengthLookup.contentLength() : -1L;
-    }
-
-    private static final class ServletContentLengthLookup {
-        private static long contentLength() {
-            var attrs = RequestContextHolder.getRequestAttributes();
-            if (attrs instanceof ServletRequestAttributes servletAttrs) {
-                return servletAttrs.getRequest().getContentLengthLong();
-            }
-            return -1L;
         }
     }
 

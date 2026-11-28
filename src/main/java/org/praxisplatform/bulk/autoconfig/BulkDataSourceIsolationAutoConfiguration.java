@@ -3,6 +3,8 @@ package org.praxisplatform.bulk.autoconfig;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
@@ -235,8 +237,17 @@ public class BulkDataSourceIsolationAutoConfiguration {
             if (raw == null) {
                 return null;
             }
-            int comma = raw.indexOf(',');
-            return comma >= 0 ? trimToNull(raw.substring(0, comma)) : raw;
+            String decoded = raw;
+            try {
+                decoded = trimToNull(URLDecoder.decode(raw, StandardCharsets.UTF_8));
+            } catch (IllegalArgumentException ignored) {
+                // Keep raw value when query parameter contains malformed percent escapes.
+            }
+            if (decoded == null) {
+                return null;
+            }
+            int comma = decoded.indexOf(',');
+            return comma >= 0 ? trimToNull(decoded.substring(0, comma)) : decoded;
         }
         Matcher h2 = H2_SCHEMA_HINT.matcher(jdbcUrl);
         if (h2.find()) {

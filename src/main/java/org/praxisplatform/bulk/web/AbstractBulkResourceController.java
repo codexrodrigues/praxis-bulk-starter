@@ -122,7 +122,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Read an authorized public bulk proposal")
     public ResponseEntity<RestApiResponse<BulkProposal>> bulkProposal(@PathVariable UUID proposalId) {
         return toResponse(BulkControllerSupport.getProposal(
-                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, proposalId));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, bulkProperties, proposalId));
     }
 
     @GetMapping("/bulk/proposals/{proposalId}/results")
@@ -135,7 +135,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     ) {
         return toResponse(BulkControllerSupport.getProposalResults(
                 this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
-                proposalId, size, after));
+                bulkProperties, proposalId, size, after));
     }
 
     @GetMapping("/bulk/executions/{executionId}")
@@ -143,7 +143,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Read an authorized bulk execution")
     public ResponseEntity<RestApiResponse<BulkExecution>> bulkExecution(@PathVariable UUID executionId) {
         return toResponse(BulkControllerSupport.getExecution(
-                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, executionId));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, bulkProperties, executionId));
     }
 
     @GetMapping("/bulk/executions/{executionId}/results")
@@ -156,7 +156,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     ) {
         return toResponse(BulkControllerSupport.getExecutionResults(
                 this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
-                executionId, size, after));
+                bulkProperties, executionId, size, after));
     }
 
     @PostMapping("/bulk/executions/{executionId}/cancel")
@@ -164,7 +164,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Request cancellation of a bulk execution")
     public ResponseEntity<RestApiResponse<BulkExecution>> cancelBulkExecution(@PathVariable UUID executionId) {
         return toResponse(BulkControllerSupport.cancelExecution(
-                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, executionId));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, bulkProperties, executionId));
     }
 
     protected final <P> ResponseEntity<RestApiResponse<BulkProposal>> evaluateBulkDomainCommand(

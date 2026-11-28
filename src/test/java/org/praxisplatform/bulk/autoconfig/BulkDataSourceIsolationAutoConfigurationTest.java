@@ -24,6 +24,7 @@ import org.praxisplatform.bulk.engine.DefaultBulkCapabilityContractProvider;
 import org.praxisplatform.bulk.engine.SpringSyncBulkExecutor;
 import org.praxisplatform.bulk.model.StoredBulkProposal;
 import org.praxisplatform.bulk.spi.BulkExecutionStore;
+import org.praxisplatform.bulk.spi.BulkIntentRedactor;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
@@ -399,9 +400,52 @@ class BulkDataSourceIsolationAutoConfigurationTest {
 
         assertThat(BulkDataSourceIsolationAutoConfiguration.extractSchemaHint(
                 "jdbc:postgresql://db:5432/erp?currentSchema=praxis_bulk,public")).isEqualTo("praxis_bulk");
+        assertThat(BulkDataSourceIsolationAutoConfiguration.extractSchemaHint(
+                "jdbc:postgresql://db:5432/erp?currentSchema=praxis_bulk%2Cpublic")).isEqualTo("praxis_bulk");
         String effectiveFromUrlHint = ReflectionTestUtils.invokeMethod(
                 PraxisBulkAutoConfiguration.class, "resolveEffectiveSchema", props);
         assertThat(effectiveFromUrlHint).isEqualTo("praxis_bulk");
+    }
+
+    @Test
+    void configuresNestedLeaseRenewalOnlyWhenStoreIsIsolatedFromHostDataSource() {
+        jdbcRunner.withPropertyValues(
+                        "spring.datasource.url=jdbc:h2:mem:shared_nested_lease;DB_CLOSE_DELAY=-1",
+                        "spring.datasource.username=sa",
+                        "spring.datasource.password="
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(ReflectionTestUtils.getField(
+                            context.getBean(SpringSyncBulkExecutor.class), "allowNestedLeaseRenewal"))
+                            .isEqualTo(false);
+                });
+
+        jdbcRunner.withPropertyValues(
+                        "spring.datasource.url=jdbc:h2:mem:host_nested_lease;DB_CLOSE_DELAY=-1",
+                        "spring.datasource.username=sa",
+                        "spring.datasource.password=",
+                        "praxis.bulk.datasource.url=jdbc:h2:mem:bulk_nested_lease;DB_CLOSE_DELAY=-1",
+                        "praxis.bulk.datasource.username=sa",
+                        "praxis.bulk.datasource.password="
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(ReflectionTestUtils.getField(
+                            context.getBean(SpringSyncBulkExecutor.class), "allowNestedLeaseRenewal"))
+                            .isEqualTo(true);
+                });
+
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(PraxisBulkAutoConfiguration.class))
+                .withBean(ObjectMapper.class, ObjectMapper::new)
+                .withPropertyValues("praxis.bulk.store=memory")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(ReflectionTestUtils.getField(
+                            context.getBean(SpringSyncBulkExecutor.class), "allowNestedLeaseRenewal"))
+                            .isEqualTo(true);
+                });
     }
 
     @Test
@@ -452,6 +496,12 @@ class BulkDataSourceIsolationAutoConfigurationTest {
                             .andExpect(MockMvcResultMatchers.status().isServiceUnavailable())
                             .andExpect(MockMvcResultMatchers.jsonPath("$.errors[0].code").value("BULK_UNAVAILABLE"));
 
+                    mvc.perform(MockMvcRequestBuilders.get(
+                                            "/api/items/bulk/proposals/{id}/results", UUID.randomUUID())
+                                    .param("size", "-5"))
+                            .andExpect(MockMvcResultMatchers.status().isServiceUnavailable())
+                            .andExpect(MockMvcResultMatchers.jsonPath("$.errors[0].code").value("BULK_UNAVAILABLE"));
+
                     BulkTenantScopeResolver tenantResolver = context.getBean(BulkTenantScopeResolver.class);
                     String prefix = "cn=enterprise-service-account-".repeat(6);
                     String actorA = prefix + "-tenant-a";
@@ -469,6 +519,19 @@ class BulkDataSourceIsolationAutoConfigurationTest {
                     } finally {
                         SecurityContextHolder.clearContext();
                     }
+                });
+
+        // Disabled mode must also boot cleanly without an ObjectMapper bean
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        BulkDataSourceIsolationAutoConfiguration.class,
+                        PraxisBulkAutoConfiguration.class
+                ))
+                .withPropertyValues("praxis.bulk.enabled=false")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(BulkIntentRedactor.class);
+                    assertThat(context).hasSingleBean(BulkOperationEngine.class);
                 });
     }
 

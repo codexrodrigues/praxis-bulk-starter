@@ -8,6 +8,8 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EntityManager;
@@ -74,6 +76,7 @@ import org.springframework.orm.jpa.JpaTransactionManager;
 import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
 import org.springframework.orm.jpa.SharedEntityManagerCreator;
 import org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Tag("unit")
@@ -534,6 +537,148 @@ class BulkJpaPersistenceTest {
         assertThat(statusInDb(2L)).isEqualTo("BATCH_APPROVED");
         assertThat(versionInDb(1L)).isEqualTo(1L);
         assertThat(versionInDb(2L)).isEqualTo(1L);
+    }
+
+    @Test
+    void atomicSharedSingleConnectionHikariPoolDoesNotDeadlock() throws Exception {
+        String dbName = "bulk_single_" + UUID.randomUUID().toString().replace("-", "");
+        String jdbcUrl = "jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE";
+        JdbcDataSource setupDs = new JdbcDataSource();
+        setupDs.setURL(jdbcUrl);
+        setupDs.setUser("sa");
+        setupDs.setPassword("");
+        try (Connection conn = setupDs.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE SCHEMA IF NOT EXISTS praxis_bulk");
+            stmt.execute("SET SCHEMA PUBLIC");
+            stmt.execute("CREATE TABLE public.single_pool_item ("
+                    + "id BIGINT PRIMARY KEY, version VARCHAR(32) NOT NULL, status VARCHAR(32) NOT NULL)");
+            stmt.execute("INSERT INTO public.single_pool_item (id, version, status) VALUES (1, 'v1', 'DRAFT')");
+        }
+        Flyway.configure()
+                .dataSource(setupDs)
+                .schemas("praxis_bulk")
+                .defaultSchema("praxis_bulk")
+                .createSchemas(false)
+                .locations("classpath:db/bulk/migration/h2")
+                .load()
+                .migrate();
+
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(jdbcUrl);
+        config.setUsername("sa");
+        config.setPassword("");
+        config.setMaximumPoolSize(1);
+        config.setConnectionTimeout(2000L);
+        HikariDataSource singlePool = new HikariDataSource(config);
+        try {
+            JdbcTemplate poolJdbc = new JdbcTemplate(singlePool);
+            DataSourceTransactionManager hostTx = new DataSourceTransactionManager(singlePool);
+            JdbcBulkStore sharedStore = new JdbcBulkStore(
+                    new NamedParameterJdbcTemplate(singlePool),
+                    new DataSourceTransactionManager(singlePool),
+                    BulkSqlDialect.detect(singlePool, "praxis_bulk"),
+                    mapper);
+
+            PraxisBulkProperties poolProps = new PraxisBulkProperties();
+            DefaultBulkDiagnosticTranslator poolTranslator = new DefaultBulkDiagnosticTranslator();
+            SpringSyncBulkExecutor executor = new SpringSyncBulkExecutor(
+                    hostTx, sharedStore, sharedStore, new BulkAuthorizationGuard() {}, poolTranslator, poolProps);
+            assertThat(ReflectionTestUtils.getField(executor, "allowNestedLeaseRenewal")).isEqualTo(false);
+
+            ObjectNode schema = (ObjectNode) mapper.readTree("""
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": { "type": "string" },
+                        "status": { "type": "string" }
+                      }
+                    }
+                    """);
+            BulkEditableFields editable = BulkEditableFields.compile(
+                    mapper, mapper.constructType(UpdateDto.class), schema,
+                    io.swagger.v3.oas.models.SpecVersion.V31, Set.of());
+
+            BulkDomainResourceAdapter<Long, Map<String, Object>> adapter = new BulkDomainResourceAdapter<>() {
+                @Override public Map<String, Object> readFilter(JsonNode node) { return Map.of(); }
+                @Override public List<Long> selectBulkIdentities(
+                        Map<String, Object> f, Collection<Long> inc, Collection<Long> exc, int max) {
+                    return inc == null ? List.of(1L) : List.copyOf(inc);
+                }
+                @Override public String currentVersion(Long id) {
+                    var versions = poolJdbc.queryForList(
+                            "SELECT version FROM public.single_pool_item WHERE id = ?", String.class, id);
+                    return versions.isEmpty() ? null : versions.getFirst();
+                }
+                @Override public Candidate evaluate(
+                        Long id, String expectedVersion, List<BulkFieldChange> changes,
+                        ResourceMutationContext ctx, BulkEditableFields fields) {
+                    String ver = currentVersion(id);
+                    if (ver == null || !ver.equals(expectedVersion)) {
+                        throw ResourceVersionPreconditionException.stale();
+                    }
+                    ObjectNode plan = mapper.createObjectNode();
+                    for (BulkFieldChange c : changes) {
+                        plan.set(c.field(), c.value());
+                    }
+                    return new Candidate(ver, mapper.createObjectNode().put("id", id), plan);
+                }
+                @Override public void update(
+                        Long id, String expectedVersion, JsonNode candidate, ResourceMutationContext ctx) {
+                    int updated = poolJdbc.update(
+                            "UPDATE public.single_pool_item SET status = ?, version = 'v2' WHERE id = ? AND version = ?",
+                            candidate.path("status").asText(), id, expectedVersion);
+                    if (updated == 0) {
+                        throw ResourceVersionPreconditionException.stale();
+                    }
+                }
+                @Override public void discardEvaluationState() {}
+            };
+
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            BulkResourceBinding<Long, Map<String, Object>> binding = new BulkResourceBinding<>(
+                    "hr.single", adapter, (BulkIdentityCodec) BulkIdentityCodecs.longs(), editable, Map.of(), Map.of());
+            DefaultBulkOperationEngine poolEngine = new DefaultBulkOperationEngine(
+                    sharedStore,
+                    sharedStore,
+                    key -> "hr.single".equals(key) ? Optional.of(binding) : Optional.empty(),
+                    new BulkTenantScopeResolver() {
+                        @Override public String currentTenantScope() { return "default"; }
+                        @Override public String currentActor() { return "alice"; }
+                    },
+                    new BulkAuthorizationGuard() {},
+                    new DefaultBulkIntentRedactor(mapper),
+                    poolTranslator,
+                    List.of(executor),
+                    hostTx,
+                    poolProps,
+                    mapper,
+                    null,
+                    BulkMetricsRecorder.NOOP);
+
+            BulkOperationContext atomicCtx = new BulkOperationContext(
+                    "hr.single",
+                    "hr.single.bulk.update",
+                    new CanonicalOperationRef("hr", "hr.single.bulk.update", "/api/single/bulk/update", "POST"),
+                    BulkMode.UNIFORM_UPDATE,
+                    ActionCollectionAtomicity.ATOMIC,
+                    50,
+                    "default",
+                    "alice");
+            BulkProposal proposal = poolEngine.evaluateUniform(
+                    atomicCtx,
+                    new BulkUniformEvaluationRequest<>(
+                            BulkExecutionMode.SYNC,
+                            new BulkSelection<>(BulkSelectionMode.EXPLICIT, List.of(new BulkTarget<>("1", "v1")), null, null),
+                            List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("APPROVED")))));
+            BulkExecution exec = poolEngine.confirm(
+                    atomicCtx, new BulkConfirmationRequest(proposal.proposalId()), "single-pool-atomic");
+            assertThat(exec.status()).isEqualTo(BulkExecutionStatus.COMPLETED);
+            assertThat(exec.totals().confirmed()).isEqualTo(1);
+            assertThat(poolJdbc.queryForObject("SELECT status FROM public.single_pool_item WHERE id = 1", String.class))
+                    .isEqualTo("APPROVED");
+        } finally {
+            singlePool.close();
+        }
     }
 
     private BulkOperationContext context(BulkMode mode, ActionCollectionAtomicity atomicity) {

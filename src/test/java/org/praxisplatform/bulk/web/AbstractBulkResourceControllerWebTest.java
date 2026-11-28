@@ -589,6 +589,36 @@ class AbstractBulkResourceControllerWebTest {
         }
     }
 
+    @Test
+    void evaluateRejectsOversizedHttpPayloadAtWebBoundaryViaContentLength() throws Exception {
+        int originalMaxBytes = fixture.properties.getMaxRequestBytes();
+        try {
+            fixture.properties.setMaxRequestBytes(1024);
+            String smallJson = """
+                    {
+                      "executionMode": "SYNC",
+                      "selection": {
+                        "mode": "EXPLICIT",
+                        "targets": [ { "id": "1", "expectedVersion": "v1" } ]
+                      },
+                      "changes": [
+                        { "field": "status", "operator": "SET", "value": "APPROVED" }
+                      ]
+                    }
+                    """;
+            // Pad whitespace so serialized AST stays ~150 bytes while HTTP Content-Length exceeds 1024 bytes.
+            byte[] oversizedBytes = (smallJson + " ".repeat(1400)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+            mockMvc.perform(post("/api/items/bulk/update/evaluation")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(oversizedBytes))
+                    .andExpect(status().isUnprocessableEntity())
+                    .andExpect(jsonPath("$.errors[0].code").value("BULK_REQUEST_TOO_LARGE"));
+        } finally {
+            fixture.properties.setMaxRequestBytes(originalMaxBytes);
+        }
+    }
+
     @Configuration
     @EnableWebMvc
     static class TestMvcConfig implements WebMvcConfigurer {

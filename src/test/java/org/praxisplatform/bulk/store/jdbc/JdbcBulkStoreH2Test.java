@@ -353,6 +353,49 @@ class JdbcBulkStoreH2Test {
         assertThat(store.findExecution("tenant-a", "hr.items", execB)).isPresent();
     }
 
+    @Test
+    void reconcileExpiredLeasesBatchesItemTotalsAcrossMultipleExecutions() {
+        Instant t0 = Instant.parse("2026-10-03T10:00:00Z");
+        UUID prop1 = saveSampleProposal(t0);
+        UUID prop2 = saveSampleProposal(t0);
+        UUID prop3 = saveSampleProposal(t0);
+
+        Reserved exec1 = (Reserved) store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", prop1, "batch-1",
+                "alice", null, "pod-1", t0.plusSeconds(30), 10, 50, t0);
+        Reserved exec2 = (Reserved) store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", prop2, "batch-2",
+                "alice", null, "pod-2", t0.plusSeconds(30), 10, 50, t0);
+        Reserved activeExec3 = (Reserved) store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", prop3, "batch-3",
+                "alice", null, "pod-3", t0.plusSeconds(300), 10, 50, t0);
+
+        UUID id1 = exec1.execution().executionId();
+        UUID id2 = exec2.execution().executionId();
+        UUID id3 = activeExec3.execution().executionId();
+
+        store.recordItemResult(id1, new StoredBulkExecutionItem(
+                id1, 0, "42", WireIdType.INTEGER, BulkItemStatus.CONFIRMED, null, List.of(), t0.plusSeconds(1)));
+        store.recordItemResult(id1, new StoredBulkExecutionItem(
+                id1, 1, "EMP-099", WireIdType.STRING, BulkItemStatus.INVALID, null, List.of(), t0.plusSeconds(2)));
+
+        int reconciled = store.reconcileExpiredLeases(t0.plusSeconds(120), t0.plusSeconds(120), 50);
+        assertThat(reconciled).isEqualTo(2);
+
+        StoredBulkExecution after1 = store.findExecution("tenant-a", "hr.items", id1).orElseThrow();
+        assertThat(after1.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+        assertThat(after1.totals().confirmed()).isEqualTo(1);
+        assertThat(after1.totals().invalid()).isEqualTo(1);
+        assertThat(after1.totals().pending()).isZero();
+
+        StoredBulkExecution after2 = store.findExecution("tenant-a", "hr.items", id2).orElseThrow();
+        assertThat(after2.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+        assertThat(after2.totals().pending()).isEqualTo(2);
+
+        StoredBulkExecution after3 = store.findExecution("tenant-a", "hr.items", id3).orElseThrow();
+        assertThat(after3.status()).isEqualTo(BulkExecutionStatus.RUNNING);
+    }
+
     private UUID saveSampleProposal(Instant now) {
         return saveSampleProposalForActor(now, "alice");
     }
