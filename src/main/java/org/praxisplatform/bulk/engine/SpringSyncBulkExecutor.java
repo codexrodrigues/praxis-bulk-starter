@@ -432,7 +432,19 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     for (int i = 0; i < items.size(); i++) {
                         StoredBulkProposalItem item = items.get(i);
                         ID domainId = decodeDomainId(binding.identityCodec(), item.wireIdentity());
-                        if (!authorizationGuard.isTargetAllowed(context, domainId)) {
+                        boolean allowed;
+                        try {
+                            allowed = authorizationGuard.isTargetAllowed(context, domainId);
+                        } catch (RuntimeException failure) {
+                            if (DefaultBulkDiagnosticTranslator.serviceUnavailableCode(failure) == null) {
+                                throw failure;
+                            }
+                            status.setRollbackOnly();
+                            var translated = diagnosticTranslator.translate(context, failure);
+                            return AtomicBatchResult.rolledBackAt(items, i, translated.itemStatus(),
+                                    List.of(translated.message()));
+                        }
+                        if (!allowed) {
                             status.setRollbackOnly();
                             return AtomicBatchResult.rolledBackAt(
                                     items,

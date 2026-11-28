@@ -132,6 +132,10 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     )
             );
         }
+        String unavailableCode = serviceUnavailableCodeOf(root);
+        if (unavailableCode != null) {
+            return unavailable(unavailableCode);
+        }
         if (root instanceof BulkExecutionException bulkEx) {
             return translateBulkExecutionException(bulkEx);
         }
@@ -191,9 +195,6 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
 
     private TranslatedFailure translateBulkExecutionException(BulkExecutionException ex) {
         int code = ex.status().value();
-        if (code == 503) {
-            return unavailable(ex.errorCode());
-        }
         if (code == 403) {
             return new TranslatedFailure(
                     BulkItemStatus.DENIED,
@@ -285,9 +286,6 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
 
     private TranslatedFailure translateResponseStatus(ResponseStatusException ex) {
         int code = ex.getStatusCode().value();
-        if (code == 503) {
-            return unavailable("BULK_UNAVAILABLE");
-        }
         String message = nonBlank(ex.getReason(), "Target request was rejected.");
         if (code == 403) {
             return new TranslatedFailure(
@@ -325,6 +323,20 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 new ResourceCommandMessage(ResourceCommandErrorCategory.UNAVAILABLE, code,
                         "A service required to process this target is unavailable.", null, Map.of())
         );
+    }
+
+    static String serviceUnavailableCode(Throwable error) {
+        return serviceUnavailableCodeOf(unwrap(error));
+    }
+
+    private static String serviceUnavailableCodeOf(Throwable cause) {
+        if (cause instanceof ResponseStatusException response && response.getStatusCode().value() == 503) {
+            return "BULK_UNAVAILABLE";
+        }
+        if (cause instanceof BulkExecutionException bulk && bulk.status() == HttpStatus.SERVICE_UNAVAILABLE) {
+            return bulk.errorCode();
+        }
+        return null;
     }
 
     private static Throwable unwrap(Throwable error) {

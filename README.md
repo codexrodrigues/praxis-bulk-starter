@@ -33,4 +33,6 @@ praxis:
 
 ### 0.1.0-rc.3 (em preparação)
 
-Quando uma dependência de política retorna HTTP 503 durante a avaliação de um item, o tradutor padrão informa a categoria `UNAVAILABLE` e o código `BULK_UNAVAILABLE` nos resultados da proposta. A mensagem pública omite a causa interna. A proposta fica `BLOCKED` e a confirmação continua retornando HTTP 409 com `BULK_PROPOSAL_BLOCKED`.
+Quando a política de um alvo retorna HTTP 503 durante a avaliação, inclusive na autorização individual, o tradutor padrão grava a categoria `UNAVAILABLE`, o código `BULK_UNAVAILABLE` e uma mensagem pública genérica. Uma `BulkExecutionException` tipada conserva seu código público. Um único alvo bloqueado torna a proposta `BLOCKED` e sua confirmação retorna HTTP 409 com `BULK_PROPOSAL_BLOCKED`.
+
+Se a indisponibilidade só aparece durante a confirmação, o resultado identifica o alvo afetado. Em `PER_ITEM`, os demais podem ser confirmados. Em `ATOMIC`, uma falha atribuível a um alvo desfaz o lote e os demais ficam `NOT_PROCESSED`. Uma falha comum à seleção de identidades retorna HTTP 503 quando a dependência indica indisponibilidade. A releitura e o replay preservam os diagnósticos originalmente gravados, inclusive nos recibos de versões anteriores.

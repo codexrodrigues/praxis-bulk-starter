@@ -491,19 +491,10 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
 
         List<EvaluatedItem> results = new ArrayList<>(normalizedTargets.size());
         for (NormalizedTarget<ID> target : normalizedTargets) {
-            boolean allowedInScope = (domainAllowedIds == null || domainAllowedIds.contains(target.domainId()))
-                    && authorizationGuard.isTargetAllowed(context, target.domainId());
-            if (!allowedInScope) {
-                results.add(EvaluatedItem.blocked(
-                        target.wireId(),
-                        target.expectedVersion(),
-                        List.of(new ResourceCommandMessage(
-                                ResourceCommandErrorCategory.PERMISSION,
-                                "BULK_TARGET_UNAVAILABLE",
-                                "Target is unavailable or not authorized for this bulk operation.",
-                                null,
-                                Map.of()))
-                ));
+            ResourceCommandMessage scopeFailure = targetScopeFailure(
+                    context, target.domainId(), domainAllowedIds == null || domainAllowedIds.contains(target.domainId()));
+            if (scopeFailure != null) {
+                results.add(EvaluatedItem.blocked(target.wireId(), target.expectedVersion(), List.of(scopeFailure)));
                 continue;
             }
             try {
@@ -591,19 +582,10 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
 
         List<EvaluatedItem> results = new ArrayList<>(normalized.size());
         for (NormalizedItemChange<ID> item : normalized) {
-            boolean allowedInScope = domainAllowedIds.contains(item.domainId())
-                    && authorizationGuard.isTargetAllowed(context, item.domainId());
-            if (!allowedInScope) {
-                results.add(EvaluatedItem.blocked(
-                        item.wireId(),
-                        item.expectedVersion(),
-                        List.of(new ResourceCommandMessage(
-                                ResourceCommandErrorCategory.PERMISSION,
-                                "BULK_TARGET_UNAVAILABLE",
-                                "Target is unavailable or not authorized for this bulk operation.",
-                                null,
-                                Map.of()))
-                ));
+            ResourceCommandMessage scopeFailure = targetScopeFailure(
+                    context, item.domainId(), domainAllowedIds.contains(item.domainId()));
+            if (scopeFailure != null) {
+                results.add(EvaluatedItem.blocked(item.wireId(), item.expectedVersion(), List.of(scopeFailure)));
                 continue;
             }
             try {
@@ -636,6 +618,21 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             }
         }
         return results;
+    }
+
+    private ResourceCommandMessage targetScopeFailure(BulkOperationContext context, Object domainId, boolean inScope) {
+        try {
+            if (inScope && authorizationGuard.isTargetAllowed(context, domainId)) {
+                return null;
+            }
+        } catch (RuntimeException failure) {
+            if (DefaultBulkDiagnosticTranslator.serviceUnavailableCode(failure) == null) {
+                throw failure;
+            }
+            return diagnosticTranslator.translate(context, failure).message();
+        }
+        return new ResourceCommandMessage(ResourceCommandErrorCategory.PERMISSION, "BULK_TARGET_UNAVAILABLE",
+                "Target is unavailable or not authorized for this bulk operation.", null, Map.of());
     }
 
     @Override
@@ -991,6 +988,11 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         } catch (BulkExecutionException ex) {
             throw ex;
         } catch (RuntimeException ex) {
+            String unavailableCode = DefaultBulkDiagnosticTranslator.serviceUnavailableCode(ex);
+            if (unavailableCode != null) {
+                throw new BulkExecutionException(HttpStatus.SERVICE_UNAVAILABLE, unavailableCode,
+                        "A service required for bulk target selection is unavailable.", null, Map.of(), ex);
+            }
             if (SECURITY_ACCESS_DENIED != null && findCauseOfType(ex, SECURITY_ACCESS_DENIED) != null) {
                 throw BulkExecutionException.forbidden("Not authorized to select targets for this bulk operation.");
             }

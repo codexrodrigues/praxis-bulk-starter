@@ -135,6 +135,108 @@ class DefaultBulkOperationEngineUnitTest {
         assertThat(denied.itemStatus()).isEqualTo(BulkItemStatus.DENIED);
         assertThat(denied.message().category()).isEqualTo(ResourceCommandErrorCategory.PERMISSION);
         assertThat(denied.message().code()).isEqualTo("BULK_TARGET_UNAVAILABLE");
+        var notFound = translator.translate(context, new ResponseStatusException(HttpStatus.NOT_FOUND, "Absent.",
+                new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE)));
+        assertThat(notFound.itemStatus()).isEqualTo(BulkItemStatus.INVALID);
+        assertThat(notFound.message().category()).isEqualTo(ResourceCommandErrorCategory.NOT_FOUND);
+        assertThat(notFound.message().code()).isEqualTo("BULK_TARGET_NOT_FOUND");
+    }
+
+    @Test
+    void policyOutageDuringTargetAuthorizationBlocksOnlyThatTargetInBothEvaluationForms() throws Exception {
+        Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        f.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+        f.records.put(2L, new DomainRecord(2L, "v1", "DRAFT", 10));
+        f.targetGuardFailures.put(2L, new IllegalStateException("private adapter",
+                new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "private reason")));
+        var uniformContext = ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE,
+                ActionCollectionAtomicity.PER_ITEM);
+        var itemsContext = ctx("hr.items", "hr.items.bulk.update-items", BulkMode.PER_ITEM_UPDATE,
+                ActionCollectionAtomicity.PER_ITEM);
+        var request = twoTargetUpdate();
+        var uniform = f.engine.evaluateUniform(uniformContext, request);
+        var items = f.engine.evaluateItems(itemsContext, new BulkItemEvaluationRequest<>(
+                BulkExecutionMode.SYNC, List.of(new BulkItemChange<>("1", "v1", request.changes()),
+                new BulkItemChange<>("2", "v1", request.changes()))));
+        for (var proposal : List.of(uniform, items)) {
+            assertThat(proposal.status()).isEqualTo(BulkProposalStatus.BLOCKED);
+            assertThat(proposal.totals().executable()).isEqualTo(1);
+            assertThat(proposal.totals().blocked()).isEqualTo(1);
+            var results = f.engine.getProposalResults("hr.items", UUID.fromString(proposal.proposalId()), 10, null);
+            assertThat(results.content().getFirst().diagnostics()).isEmpty();
+            var diagnostic = results.content().get(1).diagnostics().getFirst();
+            assertThat(diagnostic.code()).isEqualTo("BULK_UNAVAILABLE");
+            assertThat(diagnostic.category()).isEqualTo(ResourceCommandErrorCategory.UNAVAILABLE);
+            assertThat(mapper.valueToTree(diagnostic).toString()).doesNotContain("private");
+            var context = proposal == uniform ? uniformContext : itemsContext;
+            assertThatThrownBy(() -> f.engine.confirm(context, new BulkConfirmationRequest(proposal.proposalId()), "blocked"))
+                    .isInstanceOfSatisfying(BulkExecutionException.class, ex ->
+                            assertThat(ex.errorCode()).isEqualTo("BULK_PROPOSAL_BLOCKED"));
+        }
+        assertThat(f.records.values()).extracting(r -> r.version).containsExactly("v1", "v1");
+
+        var forbidden = new ResponseStatusException(HttpStatus.FORBIDDEN, "denied",
+                new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE));
+        f.targetGuardFailures.put(2L, forbidden);
+        assertThatThrownBy(() -> f.engine.evaluateUniform(uniformContext, request)).isSameAs(forbidden);
+    }
+
+    @Test
+    void confirmationAttributesTargetGuardOutageAndReplaysStoredOutcomesForBothAtomicities() throws Exception {
+        for (var atomicity : List.of(ActionCollectionAtomicity.PER_ITEM, ActionCollectionAtomicity.ATOMIC)) {
+            Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+            f.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+            f.records.put(2L, new DomainRecord(2L, "v1", "DRAFT", 10));
+            var context = ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, atomicity);
+            var proposal = f.engine.evaluateUniform(context, twoTargetUpdate());
+            var confirmation = new BulkConfirmationRequest(proposal.proposalId());
+            f.targetGuardFailures.put(2L, new BulkExecutionException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "POLICY_UNAVAILABLE", "private reason", "private target", Map.of("private", true), null));
+            var execution = f.engine.confirm(context, confirmation, "after-policy-change");
+            assertThat(execution.status()).isEqualTo(BulkExecutionStatus.COMPLETED_WITH_ERRORS);
+            var items = f.engine.getExecutionResults("hr.items", UUID.fromString(execution.executionId()), 10, null);
+            boolean perItem = atomicity == ActionCollectionAtomicity.PER_ITEM;
+            assertThat(items.content().getFirst().status()).isEqualTo(perItem ? BulkItemStatus.CONFIRMED : BulkItemStatus.NOT_PROCESSED);
+            assertThat(items.content().get(1).status()).isEqualTo(BulkItemStatus.INVALID);
+            var unavailable = items.content().get(1).diagnostics().getFirst();
+            assertThat(unavailable.category()).isEqualTo(ResourceCommandErrorCategory.UNAVAILABLE);
+            assertThat(unavailable.code()).isEqualTo("POLICY_UNAVAILABLE");
+            assertThat(mapper.valueToTree(items).toString()).doesNotContain("private");
+            f.targetGuardFailures.clear();
+            assertThat(f.engine.confirm(context, confirmation, "after-policy-change")).isEqualTo(execution);
+            assertThat(f.engine.getExecutionResults("hr.items", UUID.fromString(execution.executionId()), 10, null)).isEqualTo(items);
+            assertThat(f.records.get(1L).version).isEqualTo(perItem ? "v2" : "v1");
+            assertThat(f.records.get(2L).version).isEqualTo("v1");
+            assertThat(f.records.get(2L).status).isEqualTo("DRAFT");
+        }
+    }
+
+    @Test
+    void selectionOutageHasASanitizedProtocolErrorBeforeThereAreIndividualTargets() throws Exception {
+        Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        var context = ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM);
+        var unavailable = new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "private selection",
+                new AccessDeniedException("private cause"));
+        f.selectException = new IllegalStateException("private adapter", unavailable);
+        assertThatThrownBy(() -> f.engine.evaluateUniform(context, twoTargetUpdate()))
+                .isInstanceOfSatisfying(BulkExecutionException.class, ex -> {
+                    assertThat(ex.status()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+                    assertThat(ex.errorCode()).isEqualTo("BULK_UNAVAILABLE");
+                    assertThat(ex.getMessage()).doesNotContain("private");
+                    assertThat(ex.metadata()).isEmpty();
+                });
+        for (HttpStatus status : List.of(HttpStatus.FORBIDDEN, HttpStatus.NOT_FOUND)) {
+            var typed = new BulkExecutionException(status, "DOMAIN_SELECTION", "public reason", null, Map.of(), unavailable);
+            f.selectException = typed;
+            assertThatThrownBy(() -> f.engine.evaluateUniform(context, twoTargetUpdate())).isSameAs(typed);
+        }
+    }
+
+    private BulkUniformEvaluationRequest<String, Map<String, Object>> twoTargetUpdate() {
+        return new BulkUniformEvaluationRequest<>(BulkExecutionMode.SYNC,
+                new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                        List.of(new BulkTarget<>("1", "v1"), new BulkTarget<>("2", "v1")), null, null),
+                List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("ACTIVE"))));
     }
 
     @Test
@@ -1682,6 +1784,7 @@ class DefaultBulkOperationEngineUnitTest {
         boolean mutateVersionOnWrite = true;
         boolean throwOnReadFilter = false;
         RuntimeException selectException = null;
+        final Map<Object, RuntimeException> targetGuardFailures = new LinkedHashMap<>();
         final Set<Object> deniedTargetIds = new HashSet<>();
         final List<Object> currentVersionCalls = new ArrayList<>();
         java.util.function.Consumer<Object> onUpdateCallback = id -> {};
@@ -1786,6 +1889,10 @@ class DefaultBulkOperationEngineUnitTest {
 
                 @Override
                 public boolean isTargetAllowed(BulkOperationContext context, Object domainId) {
+                    RuntimeException failure = targetGuardFailures.get(domainId);
+                    if (failure != null) {
+                        throw failure;
+                    }
                     return !deniedTargetIds.contains(domainId);
                 }
             };
