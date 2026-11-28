@@ -96,6 +96,7 @@ import org.praxisplatform.uischema.service.base.ResourceMutationContext;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageConverter;
@@ -115,6 +116,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
@@ -311,6 +313,46 @@ class AbstractBulkResourceControllerWebTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.executionId").value(activeExecutionId.toString()))
                 .andExpect(jsonPath("$.data.status").value("CANCEL_REQUESTED"));
+    }
+
+    @Test
+    void policyOutageBlocksTheProposalWithASanitizedItemDiagnostic() throws Exception {
+        fixture.evaluationFailure = new IllegalStateException("internal adapter detail",
+                new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "internal policy endpoint",
+                        new IllegalStateException("internal policy key")));
+
+        MvcResult evaluation = mockMvc.perform(post("/api/items/bulk/update/evaluation")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "executionMode": "SYNC",
+                                  "selection": {"mode": "EXPLICIT", "targets": [{"id": "1", "expectedVersion": "v1"}]},
+                                  "changes": [{"field": "status", "operator": "SET", "value": "APPROVED"}]
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("BLOCKED"))
+                .andExpect(jsonPath("$.data.totals.blocked").value(1))
+                .andExpect(jsonPath("$.data.totals.executable").value(0))
+                .andReturn();
+        String proposalId = mapper.readTree(evaluation.getResponse().getContentAsString())
+                .path("data").path("proposalId").asText();
+        MvcResult results = mockMvc.perform(get("/api/items/bulk/proposals/{id}/results", proposalId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content[0].decision").value("BLOCKED"))
+                .andExpect(jsonPath("$.data.content[0].diagnostics[0].category").value("UNAVAILABLE"))
+                .andExpect(jsonPath("$.data.content[0].diagnostics[0].code").value("BULK_UNAVAILABLE"))
+                .andReturn();
+        assertThat(results.getResponse().getContentAsString())
+                .doesNotContain("internal adapter detail", "internal policy endpoint", "internal policy key");
+
+        mockMvc.perform(post("/api/items/bulk/update")
+                        .header("Idempotency-Key", "policy-outage")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("proposalId", proposalId))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errors[0].code").value("BULK_PROPOSAL_BLOCKED"));
+        assertThat(fixture.items.get(1L)).containsExactly("v1", "PENDING");
     }
 
     @Test
@@ -811,6 +853,7 @@ class AbstractBulkResourceControllerWebTest {
         final PraxisBulkProperties properties = new PraxisBulkProperties();
         final InMemoryBulkStore store = new InMemoryBulkStore();
         final Map<Object, String[]> items = new LinkedHashMap<>();
+        RuntimeException evaluationFailure;
         String actor = "alice";
         final BulkTenantScopeResolver tenantResolver;
         final ActionDefinitionRegistry actionRegistry;
@@ -854,6 +897,9 @@ class AbstractBulkResourceControllerWebTest {
                 public Candidate evaluate(
                         Object id, String expectedVersion, List<BulkFieldChange> changes,
                         ResourceMutationContext context, BulkEditableFields fields) {
+                    if (evaluationFailure != null) {
+                        throw evaluationFailure;
+                    }
                     String[] state = items.get(id);
                     if (state == null || !state[0].equals(expectedVersion)) {
                         throw new IllegalStateException("Stale or missing version");

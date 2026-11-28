@@ -28,3 +28,9 @@ praxis:
       schedule-enabled: false
       fixed-delay: 5m
 ```
+
+## Notas de versão
+
+### 0.1.0-rc.3 (em preparação)
+
+Quando uma dependência de política retorna HTTP 503 durante a avaliação de um item, o tradutor padrão informa a categoria `UNAVAILABLE` e o código `BULK_UNAVAILABLE` nos resultados da proposta. A mensagem pública omite a causa interna. A proposta fica `BLOCKED` e a confirmação continua retornando HTTP 409 com `BULK_PROPOSAL_BLOCKED`.

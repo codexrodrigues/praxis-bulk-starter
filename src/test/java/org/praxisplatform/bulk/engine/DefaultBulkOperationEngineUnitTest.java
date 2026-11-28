@@ -77,6 +77,7 @@ import org.praxisplatform.uischema.bulk.BulkSelection;
 import org.praxisplatform.uischema.bulk.BulkSelectionMode;
 import org.praxisplatform.uischema.bulk.BulkTarget;
 import org.praxisplatform.uischema.bulk.BulkUniformEvaluationRequest;
+import org.praxisplatform.uischema.command.ResourceCommandErrorCategory;
 import org.praxisplatform.uischema.concurrency.ResourceVersionPreconditionException;
 import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
 import org.praxisplatform.uischema.service.base.ResourceMutationContext;
@@ -86,6 +87,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.web.server.ResponseStatusException;
 
 @Tag("unit")
 class DefaultBulkOperationEngineUnitTest {
@@ -115,6 +117,24 @@ class DefaultBulkOperationEngineUnitTest {
                 io.swagger.v3.oas.models.SpecVersion.V31,
                 Set.of()
         );
+    }
+
+    @Test
+    void distinctBulkAndPermissionCodesSurviveItemDiagnosticTranslation() {
+        var translator = new DefaultBulkDiagnosticTranslator();
+        var context = ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM);
+        var unavailable = translator.translate(context, new BulkExecutionException(
+                HttpStatus.SERVICE_UNAVAILABLE, "BULK_SELECTION_TIMEOUT", "internal service",
+                "internal target", Map.of("private", "internal value"), new IllegalStateException("internal cause")));
+        assertThat(unavailable.itemStatus()).isEqualTo(BulkItemStatus.INVALID);
+        assertThat(unavailable.message().category()).isEqualTo(ResourceCommandErrorCategory.UNAVAILABLE);
+        assertThat(unavailable.message().code()).isEqualTo("BULK_SELECTION_TIMEOUT");
+        assertThat(mapper.valueToTree(unavailable.message()).toString()).doesNotContain("internal", "private");
+
+        var denied = translator.translate(context, new ResponseStatusException(HttpStatus.FORBIDDEN, "Not permitted."));
+        assertThat(denied.itemStatus()).isEqualTo(BulkItemStatus.DENIED);
+        assertThat(denied.message().category()).isEqualTo(ResourceCommandErrorCategory.PERMISSION);
+        assertThat(denied.message().code()).isEqualTo("BULK_TARGET_UNAVAILABLE");
     }
 
     @Test
@@ -1276,6 +1296,8 @@ class DefaultBulkOperationEngineUnitTest {
                         RuleDecision.DENY, "a", "Primeira regra falhou.", null),
                 new SlotViolationDetail("R2", "s2", "b2", null, DecisionStage.DOMAIN_DECISION,
                         RuleDecision.DENY, "b", "Segunda regra falhou.", null))));
+        assertThat(multiRuleDiag.itemStatus()).isEqualTo(BulkItemStatus.INVALID);
+        assertThat(multiRuleDiag.message().category()).isEqualTo(ResourceCommandErrorCategory.VALIDATION);
         assertThat(multiRuleDiag.message().code()).isEqualTo("R1");
         assertThat(multiRuleDiag.message().message())
                 .contains("Primeira regra falhou.")

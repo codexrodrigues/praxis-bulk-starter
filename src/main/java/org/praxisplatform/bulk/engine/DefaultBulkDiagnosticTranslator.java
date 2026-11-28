@@ -191,6 +191,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
 
     private TranslatedFailure translateBulkExecutionException(BulkExecutionException ex) {
         int code = ex.status().value();
+        if (code == 503) {
+            return unavailable(ex.errorCode());
+        }
         if (code == 403) {
             return new TranslatedFailure(
                     BulkItemStatus.DENIED,
@@ -282,6 +285,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
 
     private TranslatedFailure translateResponseStatus(ResponseStatusException ex) {
         int code = ex.getStatusCode().value();
+        if (code == 503) {
+            return unavailable("BULK_UNAVAILABLE");
+        }
         String message = nonBlank(ex.getReason(), "Target request was rejected.");
         if (code == 403) {
             return new TranslatedFailure(
@@ -310,6 +316,14 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
         return new TranslatedFailure(
                 BulkItemStatus.INVALID,
                 new ResourceCommandMessage(ResourceCommandErrorCategory.VALIDATION, "BULK_TARGET_INVALID", message, null, Map.of())
+        );
+    }
+
+    private static TranslatedFailure unavailable(String code) {
+        return new TranslatedFailure(
+                BulkItemStatus.INVALID,
+                new ResourceCommandMessage(ResourceCommandErrorCategory.UNAVAILABLE, code,
+                        "A service required to process this target is unavailable.", null, Map.of())
         );
     }
 
