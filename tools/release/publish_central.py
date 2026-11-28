@@ -59,7 +59,7 @@ def remaining_budget(started_at, now, total_minutes=90):
 
 
 def validation_context(checked, tag, commit, tree):
-    if not tag.startswith("v") or checked.get("gav") != ["io.github.codexrodrigues", "praxis-metadata-starter", tag[1:]]:
+    if not tag.startswith("v") or checked.get("gav") != ["io.github.codexrodrigues", "praxis-bulk-starter", tag[1:]]:
         raise ValueError("Validation receipt belongs to another release")
     if checked.get("sourceCommit") != commit or checked.get("sourceTree") != tree:
         raise ValueError("Validation receipt belongs to another source tree")

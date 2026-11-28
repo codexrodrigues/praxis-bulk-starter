@@ -16,7 +16,7 @@ from unittest import mock
 import central_bundle as bundle
 import publish_central as publisher
 
-GAV = ("io.github.codexrodrigues", "praxis-metadata-starter", "8.0.0-rc.157")
+GAV = ("io.github.codexrodrigues", "praxis-bulk-starter", "0.1.0-rc.1")
 KEY = "A" * 40
 
 
@@ -67,7 +67,7 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(self.data, second.read_bytes())
 
     def test_extra_metadata_rejected(self):
-        bad = self.rewrite(lambda entries: entries + [("io/github/codexrodrigues/praxis-metadata-starter/maven-metadata-local.xml", b"bad")])
+        bad = self.rewrite(lambda entries: entries + [("io/github/codexrodrigues/praxis-bulk-starter/maven-metadata-local.xml", b"bad")])
         with self.assertRaises(ValueError):
             self.validate(bad)
 
@@ -284,6 +284,9 @@ class PublisherTests(unittest.TestCase):
         for tag, commit, tree in (("v0.1.0-rc.160", "c" * 40, "d" * 40), ("v" + GAV[2], "f" * 40, "d" * 40), ("v" + GAV[2], "c" * 40, "f" * 40)):
             with self.subTest(tag=tag, commit=commit, tree=tree), self.assertRaises(ValueError):
                 publisher.validation_context(checked, tag, commit, tree)
+        foreign_artifact = {**checked, "gav": ["io.github.codexrodrigues", "praxis-metadata-starter", GAV[2]]}
+        with self.assertRaises(ValueError):
+            publisher.validation_context(foreign_artifact, "v" + GAV[2], "c" * 40, "d" * 40)
 
     def test_authenticated_redirects_are_not_followed(self):
         self.assertIsNone(publisher.NoRedirect().redirect_request(None, None, 307, "redirect", {}, "https://other.invalid"))
