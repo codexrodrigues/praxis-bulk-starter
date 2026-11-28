@@ -35,7 +35,7 @@ def api(path, paginate=False):
     return [item for page in data for item in page] if paginate else data
 
 
-def verify_review(repository, attestation, tree):
+def verify_review(repository, attestation, parents, tree):
     repo = f"repos/{repository}"
     pulls = api(f"{repo}/commits/{attestation}/pulls?per_page=100", paginate=True)
     matches = [pr for pr in pulls if pr.get("merged_at") and pr["merge_commit_sha"] == attestation
@@ -46,7 +46,11 @@ def verify_review(repository, attestation, tree):
             and pr["base"]["repo"]["full_name"] == repository and pr["base"]["ref"] == "main",
             "The PR must have merged this exact receipt commit into this repository's main.")
     head = pr["head"]["sha"]
-    require(api(f"{repo}/git/commits/{head}")["tree"]["sha"] == tree, "Merged tree differs from the receipt PR head.")
+    require(len(parents) == 1 or parents[1] == head, "The merge's second parent must be the endorsed PR head.")
+    reviewed = api(f"{repo}/git/commits/{head}")
+    require(pr["commits"] == 1 and [p["sha"] for p in reviewed["parents"]] == [parents[0]],
+            "The receipt PR must contain one commit directly on the tested main commit.")
+    require(reviewed["tree"]["sha"] == tree, "Merged tree differs from the receipt PR head.")
     merger = pr["merged_by"]
     require(merger["type"] == "User", "A maintainer must endorse the receipt by merging its PR.")
     permission = api(f"{repo}/collaborators/{merger['login']}/permission")["permission"]
@@ -60,12 +64,13 @@ def utc_time(value):
     return parsed
 
 
-def source_and_receipt(attestation, version, tagged=None):
+def verify_receipt(attestation, version, tagged=None):
     require(SHA.fullmatch(attestation), "Expected the full attestation commit SHA.")
     require(VERSION.fullmatch(version), "Provide the explicit release version already present in the candidate POM.")
-    parents = git("rev-list", "--parents", "-1", attestation).split()
-    require(len(parents) == 2 and parents[0] == attestation, "The receipt must be one linear commit after the tested source.")
-    source = parents[1]
+    revision, *parents = git("rev-list", "--parents", "-1", attestation).split()
+    require(revision == attestation and len(parents) in (1, 2),
+            "Expected a linear receipt commit or a two-parent receipt PR merge.")
+    source = parents[0]
     require(tagged is None or source == tagged, "The annotated release tag must point directly to the tested source.")
     subprocess.run(["git", "merge-base", "--is-ancestor", attestation, "refs/remotes/origin/main"], check=True)
     path = f"docs/release-evidence/bulk-neon/{source}.json"
@@ -98,7 +103,7 @@ def source_and_receipt(attestation, version, tagged=None):
     require(isinstance(counts, dict) and all(type(value) is int for value in counts.values())
             and counts == {"tests": 18, "skipped": 0, "errors": 0, "failures": 0},
             "Expected 18 successful tests, zero skipped, errors or failures.")
-    return source
+    return parents
 
 
 def proof_from_tag(tag):
@@ -128,9 +133,9 @@ def main():
         attestation, tagged = args.attestation, None
         require(git("rev-parse", "refs/remotes/origin/main") == attestation,
                 "Dispatch on the reviewed receipt commit at the tip of main.")
-    source = source_and_receipt(attestation, args.version, tagged)
-    verify_review(os.environ["GITHUB_REPOSITORY"], attestation, git("rev-parse", f"{attestation}^{{tree}}"))
-    print(source)
+    parents = verify_receipt(attestation, args.version, tagged)
+    verify_review(os.environ["GITHUB_REPOSITORY"], attestation, parents, git("rev-parse", f"{attestation}^{{tree}}"))
+    print(parents[0])
 
 
 if __name__ == "__main__":

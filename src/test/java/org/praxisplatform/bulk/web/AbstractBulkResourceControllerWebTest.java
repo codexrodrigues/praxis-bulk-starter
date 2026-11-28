@@ -3,10 +3,13 @@ package org.praxisplatform.bulk.web;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -30,10 +33,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkOperationEngine;
 import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
@@ -102,6 +108,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageConverter;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.mock.web.MockServletContext;
+import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -116,6 +123,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.web.client.RestClient;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -315,11 +324,23 @@ class AbstractBulkResourceControllerWebTest {
                 .andExpect(jsonPath("$.data.status").value("CANCEL_REQUESTED"));
     }
 
-    @Test
-    void policyOutageBlocksTheProposalWithASanitizedItemDiagnostic() throws Exception {
-        fixture.evaluationFailure = new IllegalStateException("internal adapter detail",
-                new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "internal policy endpoint",
-                        new IllegalStateException("internal policy key")));
+    private static Stream<RuntimeException> evaluationOutages() {
+        var builder = RestClient.builder();
+        var policy = MockRestServiceServer.bindTo(builder).build();
+        String uri = "https://policy.invalid/internal-policy-endpoint";
+        policy.expect(requestTo(uri)).andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE)
+                .header("X-Policy-Trace", "internal policy trace").body("internal policy key"));
+        var clientFailure = assertThrows(HttpServerErrorException.ServiceUnavailable.class,
+                () -> builder.build().get().uri(uri).retrieve().toBodilessEntity());
+        policy.verify();
+        return Stream.of(clientFailure, new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                "internal policy endpoint", new IllegalStateException("internal policy key")));
+    }
+
+    @ParameterizedTest
+    @MethodSource("evaluationOutages")
+    void policyOutageBlocksTheProposalWithASanitizedItemDiagnostic(RuntimeException outage) throws Exception {
+        fixture.evaluationFailure = new IllegalStateException("internal adapter detail", outage);
 
         MvcResult evaluation = mockMvc.perform(post("/api/items/bulk/update/evaluation")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -344,7 +365,8 @@ class AbstractBulkResourceControllerWebTest {
                 .andExpect(jsonPath("$.data.content[0].diagnostics[0].code").value("BULK_UNAVAILABLE"))
                 .andReturn();
         assertThat(results.getResponse().getContentAsString())
-                .doesNotContain("internal adapter detail", "internal policy endpoint", "internal policy key");
+                .doesNotContain("internal adapter detail", "internal policy endpoint", "internal policy key",
+                        "internal policy trace", "policy.invalid");
 
         mockMvc.perform(post("/api/items/bulk/update")
                         .header("Idempotency-Key", "policy-outage")

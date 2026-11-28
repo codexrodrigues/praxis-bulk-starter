@@ -33,12 +33,12 @@ praxis:
 
 O perfil Maven `ci-smoke-unit` executa os testes unitários e de composição Spring sem banco. A CI também executa os contratos Python de release. A prova de persistência é executada pelo operador fora do GitHub Actions em uma branch Neon PostgreSQL 17 dedicada. Ela cobre 18 métodos de JDBC, JPA, migração Flyway e concorrência.
 
-Antes do corte, um PR acrescenta o recibo da prova como única alteração sobre o commit da versão final. A tag aponta para o commit testado e referencia o commit do recibo. O workflow verifica esse vínculo antes de assinar e publicar os artefatos. [Guia de release](RELEASING.md) · [Política de Actions](ACTIONS-RELEASE-POLICY.md)
+Antes do corte, um PR acrescenta o recibo da prova como única alteração sobre o commit da versão final. A tag aponta para o commit testado e referencia a integração do recibo na `main`. O workflow verifica esse vínculo antes de assinar e publicar os artefatos. [Guia de release](RELEASING.md) · [Política de Actions](ACTIONS-RELEASE-POLICY.md)
 
 ## Notas de versão
 
 ### 0.1.0-rc.3 (em preparação)
 
-Quando a política de um alvo retorna HTTP 503 durante a avaliação, inclusive na autorização individual, o tradutor padrão grava a categoria `UNAVAILABLE`, o código `BULK_UNAVAILABLE` e uma mensagem pública genérica. Uma `BulkExecutionException` tipada conserva seu código público. Um único alvo bloqueado torna a proposta `BLOCKED` e sua confirmação retorna HTTP 409 com `BULK_PROPOSAL_BLOCKED`.
+Quando a política de um alvo retorna HTTP 503 durante a avaliação, inclusive na autorização individual, o tradutor padrão grava a categoria `UNAVAILABLE`, o código `BULK_UNAVAILABLE` e uma mensagem pública genérica. Isso inclui respostas 503 que o adaptador recebe por `RestClient` ou `RestTemplate`. O diagnóstico por alvo de uma `BulkExecutionException` tipada conserva seu código público. Um único alvo bloqueado torna a proposta `BLOCKED` e sua confirmação retorna HTTP 409 com `BULK_PROPOSAL_BLOCKED`.
 
 Se a indisponibilidade só aparece durante a confirmação, o resultado identifica o alvo afetado. Em `PER_ITEM`, os demais podem ser confirmados. Em `ATOMIC`, uma falha atribuível a um alvo desfaz o lote e os demais ficam `NOT_PROCESSED`. Uma falha comum à seleção de identidades retorna HTTP 503 quando a dependência indica indisponibilidade. A releitura e o replay preservam os diagnósticos originalmente gravados, inclusive nos recibos de versões anteriores.

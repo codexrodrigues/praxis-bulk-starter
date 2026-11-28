@@ -23,6 +23,7 @@ import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.TransactionTimedOutException;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
@@ -333,6 +334,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
         if (cause instanceof ResponseStatusException response && response.getStatusCode().value() == 503) {
             return "BULK_UNAVAILABLE";
         }
+        if (cause instanceof RestClientResponseException client && client.getStatusCode().value() == 503) {
+            return "BULK_UNAVAILABLE";
+        }
         if (cause instanceof BulkExecutionException bulk && bulk.status() == HttpStatus.SERVICE_UNAVAILABLE) {
             return bulk.errorCode();
         }
@@ -370,6 +374,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 || ex instanceof PraxisRuleViolationException
                 || isInstance(ex, JPA_ENTITY_NOT_FOUND)
                 || ex instanceof ResponseStatusException
+                || ex instanceof RestClientResponseException
                 || ex instanceof ConstraintViolationException;
     }
 

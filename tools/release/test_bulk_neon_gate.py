@@ -1,12 +1,14 @@
 """Offline checks for the Neon release gate's evidence and branch custody."""
 import io
 import json
+import multiprocessing
 import sys
 import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -173,6 +175,46 @@ class ChildCustodyTests(unittest.TestCase):
             self.cleanup_child()
 
 
+def hold_checkout_in_separate_process(intent, ready, finish):
+    gate.INTENT = intent
+    with gate.checkout_custody():
+        ready.set()
+        finish.wait(30)
+
+
+class CheckoutCustodyTests(unittest.TestCase):
+    def test_run_and_recovery_contend_before_any_write_and_recover_after_process_death(self):
+        context = multiprocessing.get_context('spawn')
+        ready, finish = context.Event(), context.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            intent = Path(tmp) / 'artifacts/bulk-neon-intent.json'
+            receipt = Path(tmp) / 'target/bulk-neon-gate.json'
+            intent.parent.mkdir()
+            receipt.parent.mkdir()
+            intent.write_text('{"cleanup":{"branch_absent":true,"endpoints_absent":true}}')
+            receipt.write_text('original receipt')
+            original = (intent.read_bytes(), receipt.read_bytes())
+            holder = context.Process(target=hold_checkout_in_separate_process, args=(intent, ready, finish))
+            holder.start()
+            try:
+                self.assertTrue(ready.wait(10), 'Child failed to acquire checkout custody')
+                with mock.patch.object(gate, 'INTENT', intent), mock.patch.object(gate, 'RECEIPT', receipt):
+                    for contender in (gate.run, gate.recover_cleanup):
+                        with self.subTest(command=contender.__name__), self.assertRaisesRegex(gate.GateError, 'owns this checkout'):
+                            contender()
+                        self.assertEqual(original, (intent.read_bytes(), receipt.read_bytes()))
+                    holder.kill()
+                    holder.join(10)
+                    self.assertFalse(holder.is_alive())
+                    gate.recover_cleanup()
+                    self.assertEqual(original, (intent.read_bytes(), receipt.read_bytes()))
+            finally:
+                if holder.is_alive():
+                    holder.kill()
+                    holder.join(10)
+                holder.close()
+
+
 class GateReceiptTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
@@ -232,6 +274,27 @@ class GateReceiptTests(unittest.TestCase):
         self.assertEqual((receipt['parent_id'], receipt['branch_id'], receipt['endpoint_id']),
                          ('br-parent', 'br-child', 'ep-child'))
         self.assertNotIn('fixture-private-password', raw)
+
+    def test_expires_after_passing_tests_and_cleanup(self):
+        start = datetime(2026, 11, 28, tzinfo=timezone.utc)
+        expiry = start + timedelta(minutes=90)
+        finished = expiry + timedelta(microseconds=1)
+        with mock.patch.object(gate, 'utcnow', side_effect=[start, start, finished]):
+            with self.assertRaisesRegex(gate.GateError, 'assigned child TTL'):
+                gate.run()
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual(receipt, json.loads(self.intent.read_text()))
+        self.assertEqual(receipt['status'], 'failed')
+        self.assertEqual(receipt['tests'], self.inventory)
+        self.assertEqual(receipt['finished_utc'], finished.isoformat())
+        self.assertEqual(receipt['cleanup'], {'branch_absent': True, 'endpoints_absent': True})
+        self.remove.assert_called_once()
+
+    def test_exact_ttl_boundary_matches_pre_tag_verification(self):
+        start = datetime(2026, 11, 28, tzinfo=timezone.utc)
+        with mock.patch.object(gate, 'utcnow', side_effect=[start, start, start + timedelta(minutes=90)]):
+            gate.run()
+        self.assertEqual(json.loads(self.receipt.read_text())['status'], 'passed')
 
     def test_revokes_old_receipt_on_preflight_failure(self):
         self.receipt.write_text('{"status":"passed","commit":"old"}')

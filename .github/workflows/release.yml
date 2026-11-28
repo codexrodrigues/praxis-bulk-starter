@@ -8,7 +8,7 @@ name: CI and Release Java Starter (praxis-bulk-starter)
       create_tag:
         description: Create the annotated release tag from the reviewed receipt on main.
         required: false
-        default: true
+        default: false
         type: boolean
       version:
         description: Exact release version already committed in the tested source POM.
@@ -78,7 +78,7 @@ jobs:
           set -euo pipefail
           git fetch origin +refs/heads/main:refs/remotes/origin/main --tags
           [[ "$(git rev-parse origin/main)" == "$GITHUB_SHA" ]] || { echo 'main advanced; inspect the new tip.'; exit 1; }
-          [[ "$(git rev-list --parents -1 HEAD)" == "$GITHUB_SHA $SOURCE_SHA" ]] || exit 1
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse HEAD^1)" == "$SOURCE_SHA" ]] || exit 1
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git tag -a "v$VERSION" "$SOURCE_SHA" -m "Release v$VERSION" -m "Bulk-Release-Attestation: $GITHUB_SHA"
@@ -99,6 +99,8 @@ jobs:
         run: echo "PRAXIS_RELEASE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         with:
+          # Fetch the event commit separately so checkout preserves the annotated tag object.
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Authenticate the receipt referenced by the annotated tag

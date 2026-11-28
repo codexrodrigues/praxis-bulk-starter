@@ -1,5 +1,6 @@
 """Run the Bulk contract tests on one expiring Neon child and attest its deletion."""
 
+import errno
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import sys
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlencode, urlsplit
@@ -260,6 +262,29 @@ def save_json(path, data):
     pending.replace(path)
 
 
+@contextmanager
+def checkout_custody():
+    # Keep the inode outside Maven's target directory and never unlink it.
+    # Closing the non-inheritable descriptor releases the kernel lock, also on process exit.
+    path = INTENT.with_suffix('.lock')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as lock:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK}:
+                raise GateError('Another Bulk gate or cleanup owns this checkout') from None
+            raise
+        yield
+
+
+@checkout_custody()
 def recover_cleanup():
     if not INTENT.exists():
         return
@@ -276,6 +301,7 @@ def recover_cleanup():
     save_json(RECEIPT, record)
 
 
+@checkout_custody()
 def run():
     RECEIPT.unlink(missing_ok=True)
     if INTENT.exists():
@@ -293,10 +319,12 @@ def run():
     baseline = api(f'{base}/branches/{parent}')['branch']
     require(baseline['project_id'] == project and baseline['id'] == parent and not baseline.get('expires_at'), 'Invalid durable parent')
     require(locate_child(base, name) is None, 'Generated branch name already in use')
+    started = utcnow()
     receipt = {'commit': head, 'tree': tree, 'project_id': project, 'parent_id': parent, 'name': name, 'status': 'failed',
-               'started_utc': utcnow().isoformat(), 'cleanup': {'branch_absent': False, 'endpoints_absent': False}}
+               'started_utc': started.isoformat(), 'cleanup': {'branch_absent': False, 'endpoints_absent': False}}
     child = None
     create_rejected = False
+    suite_verified = False
     save_json(INTENT, receipt)
     try:
         created = api(base + '/branches', 'POST', {'branch': {'name': name, 'parent_id': parent, 'expires_at': ttl.isoformat()},
@@ -325,6 +353,7 @@ def run():
         receipt['tests'] = verify_reports(ROOT / 'target/surefire-neon-reports', inventory)
         receipt['test_counts'] = {'tests': sum(map(len, receipt['tests'].values())), 'skipped': 0, 'errors': 0, 'failures': 0}
         check_source(head)
+        suite_verified = True
     except Exception as problem:
         create_rejected = isinstance(problem, CreateRejected)
         if create_rejected:
@@ -336,12 +365,16 @@ def run():
         try:
             receipt['cleanup'] = confirm_cleanup(base, project, parent, name, child, create_rejected)
         finally:
-            if receipt.get('tests') and receipt['cleanup']['branch_absent'] and receipt['cleanup']['endpoints_absent'] and sys.exc_info()[0] is None:
+            finished = utcnow()
+            within_ttl = started <= finished <= ttl and started < ttl <= started + timedelta(minutes=90)
+            if suite_verified and receipt['cleanup']['branch_absent'] and receipt['cleanup']['endpoints_absent'] and within_ttl:
                 receipt['status'] = 'passed'
-            receipt['finished_utc'] = utcnow().isoformat()
+            receipt['finished_utc'] = finished.isoformat()
             save_json(INTENT, receipt)
             save_json(RECEIPT, receipt)
             print(f'Bulk Neon gate {receipt["status"]}; receipt {RECEIPT.relative_to(ROOT)}', flush=True)
+    require(within_ttl, 'Campaign did not finish within the assigned child TTL')
+    require(receipt['status'] == 'passed', 'Incomplete test or cleanup evidence')
 
 
 if __name__ == '__main__':

@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -21,8 +22,12 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.praxisplatform.bulk.api.BulkExecutionCompletedEvent;
 import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkExecutionStartedEvent;
@@ -81,12 +86,15 @@ import org.praxisplatform.uischema.command.ResourceCommandErrorCategory;
 import org.praxisplatform.uischema.concurrency.ResourceVersionPreconditionException;
 import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
 import org.praxisplatform.uischema.service.base.ResourceMutationContext;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.server.ResponseStatusException;
 
 @Tag("unit")
@@ -140,15 +148,37 @@ class DefaultBulkOperationEngineUnitTest {
         assertThat(notFound.itemStatus()).isEqualTo(BulkItemStatus.INVALID);
         assertThat(notFound.message().category()).isEqualTo(ResourceCommandErrorCategory.NOT_FOUND);
         assertThat(notFound.message().code()).isEqualTo("BULK_TARGET_NOT_FOUND");
+
+        for (var status : List.of(HttpStatus.FORBIDDEN, HttpStatus.NOT_FOUND)) {
+            var clientRejection = HttpClientErrorException.create(status, "private rejection", new HttpHeaders(),
+                    "private body".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+            clientRejection.initCause(clientOutage());
+            var translated = translator.translate(context, new IllegalStateException("wrapper", clientRejection));
+            assertThat(translated.message().category()).isEqualTo(ResourceCommandErrorCategory.UNEXPECTED_SANITIZED);
+            assertThat(translated.message().code()).isEqualTo("BULK_TARGET_INVALID");
+            assertThat(mapper.valueToTree(translated.message()).toString()).doesNotContain("private");
+        }
     }
 
-    @Test
-    void policyOutageDuringTargetAuthorizationBlocksOnlyThatTargetInBothEvaluationForms() throws Exception {
+    private static HttpServerErrorException clientOutage() {
+        var headers = new HttpHeaders();
+        headers.set("X-Policy-Trace", "private header");
+        return HttpServerErrorException.create(HttpStatus.SERVICE_UNAVAILABLE, "private reason", headers,
+                "private body".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+    }
+
+    private static Stream<RuntimeException> policyOutages() {
+        return Stream.of(new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "private selection",
+                        new AccessDeniedException("private cause")), clientOutage());
+    }
+
+    @ParameterizedTest
+    @MethodSource("policyOutages")
+    void policyOutageDuringTargetAuthorizationBlocksOnlyThatTargetInBothEvaluationForms(RuntimeException outage) throws Exception {
         Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
         f.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
         f.records.put(2L, new DomainRecord(2L, "v1", "DRAFT", 10));
-        f.targetGuardFailures.put(2L, new IllegalStateException("private adapter",
-                new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "private reason")));
+        f.targetGuardFailures.put(2L, new IllegalStateException("private adapter", outage));
         var uniformContext = ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE,
                 ActionCollectionAtomicity.PER_ITEM);
         var itemsContext = ctx("hr.items", "hr.items.bulk.update-items", BulkMode.PER_ITEM_UPDATE,
@@ -181,8 +211,17 @@ class DefaultBulkOperationEngineUnitTest {
         assertThatThrownBy(() -> f.engine.evaluateUniform(uniformContext, request)).isSameAs(forbidden);
     }
 
-    @Test
-    void confirmationAttributesTargetGuardOutageAndReplaysStoredOutcomesForBothAtomicities() throws Exception {
+    private static Stream<Arguments> confirmationOutages() {
+        return Stream.of(
+                Arguments.of(new BulkExecutionException(HttpStatus.SERVICE_UNAVAILABLE, "POLICY_UNAVAILABLE",
+                        "private reason", "private target", Map.of("private", true), null), "POLICY_UNAVAILABLE"),
+                Arguments.of(new IllegalStateException("private adapter", clientOutage()), "BULK_UNAVAILABLE"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("confirmationOutages")
+    void confirmationAttributesTargetGuardOutageAndReplaysStoredOutcomesForBothAtomicities(
+            RuntimeException outage, String expectedCode) throws Exception {
         for (var atomicity : List.of(ActionCollectionAtomicity.PER_ITEM, ActionCollectionAtomicity.ATOMIC)) {
             Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
             f.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
@@ -190,8 +229,7 @@ class DefaultBulkOperationEngineUnitTest {
             var context = ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, atomicity);
             var proposal = f.engine.evaluateUniform(context, twoTargetUpdate());
             var confirmation = new BulkConfirmationRequest(proposal.proposalId());
-            f.targetGuardFailures.put(2L, new BulkExecutionException(HttpStatus.SERVICE_UNAVAILABLE,
-                    "POLICY_UNAVAILABLE", "private reason", "private target", Map.of("private", true), null));
+            f.targetGuardFailures.put(2L, outage);
             var execution = f.engine.confirm(context, confirmation, "after-policy-change");
             assertThat(execution.status()).isEqualTo(BulkExecutionStatus.COMPLETED_WITH_ERRORS);
             var items = f.engine.getExecutionResults("hr.items", UUID.fromString(execution.executionId()), 10, null);
@@ -200,7 +238,7 @@ class DefaultBulkOperationEngineUnitTest {
             assertThat(items.content().get(1).status()).isEqualTo(BulkItemStatus.INVALID);
             var unavailable = items.content().get(1).diagnostics().getFirst();
             assertThat(unavailable.category()).isEqualTo(ResourceCommandErrorCategory.UNAVAILABLE);
-            assertThat(unavailable.code()).isEqualTo("POLICY_UNAVAILABLE");
+            assertThat(unavailable.code()).isEqualTo(expectedCode);
             assertThat(mapper.valueToTree(items).toString()).doesNotContain("private");
             f.targetGuardFailures.clear();
             assertThat(f.engine.confirm(context, confirmation, "after-policy-change")).isEqualTo(execution);
@@ -211,12 +249,11 @@ class DefaultBulkOperationEngineUnitTest {
         }
     }
 
-    @Test
-    void selectionOutageHasASanitizedProtocolErrorBeforeThereAreIndividualTargets() throws Exception {
+    @ParameterizedTest
+    @MethodSource("policyOutages")
+    void selectionOutageHasASanitizedProtocolErrorBeforeThereAreIndividualTargets(RuntimeException unavailable) throws Exception {
         Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
         var context = ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM);
-        var unavailable = new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "private selection",
-                new AccessDeniedException("private cause"));
         f.selectException = new IllegalStateException("private adapter", unavailable);
         assertThatThrownBy(() -> f.engine.evaluateUniform(context, twoTargetUpdate()))
                 .isInstanceOfSatisfying(BulkExecutionException.class, ex -> {
