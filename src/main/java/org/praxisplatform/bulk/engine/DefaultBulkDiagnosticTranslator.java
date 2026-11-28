@@ -12,8 +12,11 @@ import org.praxisplatform.uischema.bulk.BulkItemStatus;
 import org.praxisplatform.uischema.command.ResourceCommandErrorCategory;
 import org.praxisplatform.uischema.command.ResourceCommandMessage;
 import org.praxisplatform.uischema.concurrency.ResourceVersionPreconditionException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
@@ -55,6 +58,30 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                             ResourceCommandErrorCategory.PRECONDITION,
                             "BULK_VERSION_CONFLICT",
                             "Resource version changed concurrently.",
+                            null,
+                            Map.of()
+                    )
+            );
+        }
+        if (root instanceof DataIntegrityViolationException) {
+            return new TranslatedFailure(
+                    BulkItemStatus.CONFLICT,
+                    new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
+                            "BULK_DATA_INTEGRITY_CONFLICT",
+                            "Operation conflicts with database integrity constraints.",
+                            null,
+                            Map.of()
+                    )
+            );
+        }
+        if (root instanceof TransactionTimedOutException || root instanceof QueryTimeoutException) {
+            return new TranslatedFailure(
+                    BulkItemStatus.INVALID,
+                    new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.UNAVAILABLE,
+                            "BULK_UNIT_DEADLINE_EXCEEDED",
+                            "Target processing exceeded unit deadline.",
                             null,
                             Map.of()
                     )
@@ -242,9 +269,13 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     || current instanceof BulkExecutionException
                     || current instanceof ResponseStatusException
                     || current instanceof ConstraintViolationException
+                    || current instanceof DataIntegrityViolationException
+                    || current instanceof TransactionTimedOutException
+                    || current instanceof QueryTimeoutException
                     || isInstance(current, SECURITY_ACCESS_DENIED)
                     || isInstance(current, OptimisticLockingFailureException.class)
-                    || isInstance(current, JPA_OPTIMISTIC_LOCK)) {
+                    || isInstance(current, JPA_OPTIMISTIC_LOCK)
+                    || isInstance(current, JPA_ENTITY_NOT_FOUND)) {
                 return current;
             }
             current = current.getCause();

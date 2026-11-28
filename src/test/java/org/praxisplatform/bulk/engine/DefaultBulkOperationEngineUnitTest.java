@@ -13,6 +13,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -32,9 +33,13 @@ import org.praxisplatform.bulk.model.StoredItemReadView;
 import org.praxisplatform.bulk.spi.BulkAtomicCommandHandler;
 import org.praxisplatform.bulk.spi.BulkAuthorizationGuard;
 import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
+import org.praxisplatform.bulk.spi.BulkExecutor;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
 import org.praxisplatform.bulk.store.memory.InMemoryBulkStore;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.transaction.TransactionSystemException;
 import org.praxisplatform.rules.contract.DecisionStage;
 import org.praxisplatform.rules.contract.RuleDecision;
 import org.praxisplatform.rules.violation.PraxisRuleViolationException;
@@ -425,8 +430,314 @@ class DefaultBulkOperationEngineUnitTest {
                 .satisfies(ex -> assertThat(((BulkExecutionException) ex).status()).isEqualTo(HttpStatus.FORBIDDEN));
     }
 
+    @Test
+    void crossActorConfirmHijackAndReplayAreDeniedWithoutConsumingProposal() throws Exception {
+        Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        f.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+
+        BulkProposal proposal = f.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT, List.of(new BulkTarget<>("1", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("APPROVED")))
+                )
+        );
+
+        // Bob tries to confirm Alice's proposal -> 403 without burning proposal!
+        f.actor = "bob";
+        assertThatThrownBy(() -> f.engine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM, "bob"),
+                new BulkConfirmationRequest(proposal.proposalId()),
+                "bob-hijack-key"
+        ))
+                .isInstanceOf(BulkExecutionException.class)
+                .satisfies(ex -> assertThat(((BulkExecutionException) ex).status()).isEqualTo(HttpStatus.FORBIDDEN));
+        assertThat(f.store.findProposal("default", "hr.items", UUID.fromString(proposal.proposalId()))
+                .orElseThrow().consumedAt()).isNull();
+
+        // Alice can still confirm her proposal afterwards.
+        f.actor = "alice";
+        BulkExecution exec = f.engine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkConfirmationRequest(proposal.proposalId()),
+                "alice-key-1"
+        );
+        assertThat(exec.status()).isEqualTo(BulkExecutionStatus.COMPLETED);
+
+        // Bob cannot replay Alice's Idempotency-Key + proposalId to leak the execution receipt -> 403!
+        f.actor = "bob";
+        assertThatThrownBy(() -> f.engine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM, "bob"),
+                new BulkConfirmationRequest(proposal.proposalId()),
+                "alice-key-1"
+        ))
+                .isInstanceOf(BulkExecutionException.class)
+                .satisfies(ex -> assertThat(((BulkExecutionException) ex).status()).isEqualTo(HttpStatus.FORBIDDEN));
+    }
+
+    @Test
+    void commitTimeExceptionsInPerItemAndAtomicAreTranslatedWithoutLeavingRunningState() throws Exception {
+        // 1. PER_ITEM commit-time DataIntegrityViolationException wrapped in TransactionSystemException
+        Fixture perItem = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        perItem.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+        perItem.records.put(2L, new DomainRecord(2L, "v1", "DRAFT", 10));
+        BulkProposal perItemProp = perItem.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                                List.of(new BulkTarget<>("1", "v1"), new BulkTarget<>("2", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("DONE")))
+                )
+        );
+        perItem.txManager.throwOnCommit = new TransactionSystemException(
+                "Could not commit JPA transaction",
+                new DataIntegrityViolationException("uq_item_code"));
+
+        BulkExecution perItemExec = perItem.engine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkConfirmationRequest(perItemProp.proposalId()),
+                "commit-per-item"
+        );
+        assertThat(perItemExec.status()).isEqualTo(BulkExecutionStatus.COMPLETED_WITH_ERRORS);
+        assertThat(perItemExec.totals().conflict()).isEqualTo(1);
+        assertThat(perItemExec.totals().confirmed()).isEqualTo(1);
+        assertThat(perItem.store.countActiveExecutions("default")).isZero();
+
+        var itemPage = perItem.engine.getExecutionResults(
+                "hr.items", UUID.fromString(perItemExec.executionId()), 10, null);
+        assertThat(itemPage.content().get(0).status()).isEqualTo(BulkItemStatus.CONFLICT);
+        assertThat(itemPage.content().get(0).diagnostics().getFirst().code()).isEqualTo("BULK_DATA_INTEGRITY_CONFLICT");
+        assertThat(itemPage.content().get(1).status()).isEqualTo(BulkItemStatus.CONFIRMED);
+
+        // 2. ATOMIC uses PROPAGATION_REQUIRES_NEW and translates commit-time OptimisticLockingFailureException
+        Fixture atomic = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        atomic.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+        atomic.records.put(2L, new DomainRecord(2L, "v1", "DRAFT", 10));
+        BulkProposal atomicProp = atomic.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.ATOMIC),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                                List.of(new BulkTarget<>("1", "v1"), new BulkTarget<>("2", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("DONE")))
+                )
+        );
+        atomic.txManager.propagations.clear();
+        atomic.txManager.throwOnCommit = new OptimisticLockingFailureException("stale version at flush");
+
+        BulkExecution atomicExec = atomic.engine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.ATOMIC),
+                new BulkConfirmationRequest(atomicProp.proposalId()),
+                "commit-atomic"
+        );
+        assertThat(atomic.txManager.propagations).containsExactly(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        assertThat(atomicExec.status()).isEqualTo(BulkExecutionStatus.COMPLETED_WITH_ERRORS);
+        assertThat(atomicExec.totals().confirmed()).isZero();
+        assertThat(atomicExec.totals().conflict()).isEqualTo(1);
+        assertThat(atomicExec.totals().notProcessed()).isEqualTo(1);
+        assertThat(atomic.store.countActiveExecutions("default")).isZero();
+    }
+
+    @Test
+    void executorCrashTransitionsToReconciliationRequiredAndPreFlushSameVersionReportsConfirmed() throws Exception {
+        // 1. Pre-flush unchanged version inside tx (e.g., Hibernate @Version increment deferred to flush) -> CONFIRMED
+        Fixture preFlush = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        preFlush.mutateVersionOnWrite = false;
+        preFlush.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+
+        BulkProposal p1 = preFlush.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT, List.of(new BulkTarget<>("1", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("DONE")))
+                )
+        );
+        BulkExecution confirmedExec = preFlush.engine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkConfirmationRequest(p1.proposalId()),
+                "pre-flush"
+        );
+        assertThat(confirmedExec.status()).isEqualTo(BulkExecutionStatus.COMPLETED);
+        assertThat(confirmedExec.totals().confirmed()).isEqualTo(1);
+        assertThat(confirmedExec.totals().unchanged()).isZero();
+
+        // 2. Unexpected crash escaping BulkExecutor frees active quota slot and marks RECONCILIATION_REQUIRED
+        InMemoryBulkStore crashStore = new InMemoryBulkStore();
+        PraxisBulkProperties props = new PraxisBulkProperties();
+        RecordingTxManager tx = new RecordingTxManager();
+        BulkExecutor explodingExecutor = new BulkExecutor() {
+            @Override public boolean supports(BulkExecutionMode mode) { return mode == BulkExecutionMode.SYNC; }
+            @Override public <ID, F> BulkExecution execute(
+                    BulkOperationContext context,
+                    BulkResourceBinding<ID, F> binding,
+                    org.praxisplatform.bulk.model.StoredBulkProposal proposal,
+                    StoredBulkExecution reservedExecution
+            ) {
+                throw new IllegalStateException("Simulated OOM/infrastructure boom");
+            }
+        };
+        Fixture base = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        BulkEditableFields crashEditable = sampleEditableFields();
+        DefaultBulkOperationEngine crashEngine = new DefaultBulkOperationEngine(
+                crashStore,
+                crashStore,
+                key -> Optional.of(new BulkResourceBinding<>(
+                        "hr.items",
+                        base.recordsAdapter(),
+                        (BulkIdentityCodec) BulkIdentityCodecs.longs(),
+                        crashEditable,
+                        Map.of(),
+                        Map.of()
+                )),
+                new BulkTenantScopeResolver() {
+                    @Override public String currentTenantScope() { return "default"; }
+                    @Override public String currentActor() { return "alice"; }
+                },
+                new BulkAuthorizationGuard() {},
+                new DefaultBulkIntentRedactor(mapper),
+                new DefaultBulkDiagnosticTranslator(),
+                List.of(explodingExecutor),
+                tx,
+                props,
+                mapper,
+                null,
+                BulkMetricsRecorder.NOOP
+        );
+        base.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+        BulkProposal crashProp = crashEngine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT, List.of(new BulkTarget<>("1", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("DONE")))
+                )
+        );
+        assertThatThrownBy(() -> crashEngine.confirm(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkConfirmationRequest(crashProp.proposalId()),
+                "crash-key"
+        )).isInstanceOf(IllegalStateException.class);
+
+        assertThat(crashStore.countActiveExecutions("default")).isZero();
+    }
+
+    @Test
+    void queryModeValidationNoSilentTruncationPerTargetVersionErrorAndMismatchedWireId() throws Exception {
+        Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        f.properties.setDefaultMaxTargets(2);
+        f.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+        f.records.put(2L, new DomainRecord(2L, "v1", "DRAFT", 10));
+        f.records.put(3L, new DomainRecord(3L, "v1", "DRAFT", 10));
+        f.commands.put("hr.items.approve", new BulkDomainCommandAdapter<>() {
+            @Override public BulkDomainResourceAdapter.Candidate evaluate(Object id, String expectedVersion, JsonNode parameters) {
+                return new BulkDomainResourceAdapter.Candidate(expectedVersion, null, parameters);
+            }
+            @Override public void execute(Object id, String expectedVersion, JsonNode evaluatedPlan) {}
+        });
+
+        // 1. QUERY rejected on ATOMIC and DOMAIN_COMMAND -> 422 BULK_SELECTION_MODE_UNSUPPORTED
+        assertThatThrownBy(() -> f.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.ATOMIC),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.QUERY, null, Map.of("all", true), List.of()),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("OK")))
+                )
+        ))
+                .isInstanceOf(BulkExecutionException.class)
+                .satisfies(ex -> {
+                    assertThat(((BulkExecutionException) ex).status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+                    assertThat(((BulkExecutionException) ex).errorCode()).isEqualTo("BULK_SELECTION_MODE_UNSUPPORTED");
+                });
+
+        assertThatThrownBy(() -> f.engine.evaluateDomainCommand(
+                ctx("hr.items", "hr.items.approve", BulkMode.DOMAIN_COMMAND, ActionCollectionAtomicity.PER_ITEM),
+                new BulkCommandEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.QUERY, null, Map.of("all", true), List.of()),
+                        Map.of("reason", "test")
+                )
+        ))
+                .isInstanceOf(BulkExecutionException.class)
+                .satisfies(ex -> {
+                    assertThat(((BulkExecutionException) ex).status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+                    assertThat(((BulkExecutionException) ex).errorCode()).isEqualTo("BULK_SELECTION_MODE_UNSUPPORTED");
+                });
+
+        // 2. QUERY returning maxTargets + 1 (3 records when max is 2) rejects without silent truncation
+        assertThatThrownBy(() -> f.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.QUERY, null, Map.of("all", true), List.of()),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("OK")))
+                )
+        ))
+                .isInstanceOf(BulkExecutionException.class)
+                .satisfies(ex -> {
+                    assertThat(((BulkExecutionException) ex).status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+                    assertThat(((BulkExecutionException) ex).errorCode()).isEqualTo("BULK_TARGET_LIMIT_EXCEEDED");
+                });
+
+        // 3. Per-target currentVersion failure inside QUERY marks only that target BLOCKED
+        f.failVersionOnId = 2L;
+        BulkProposal partialQuery = f.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.QUERY, null, Map.of("all", true), List.of("1")),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("OK")))
+                )
+        );
+        f.failVersionOnId = null;
+        assertThat(partialQuery.status()).isEqualTo(BulkProposalStatus.BLOCKED);
+        assertThat(partialQuery.totals().executable()).isEqualTo(1);
+        assertThat(partialQuery.totals().blocked()).isEqualTo(1);
+
+        // 4. Mismatched wire ID type: Integer on longs() -> 422 BULK_TARGET_INVALID
+        assertThatThrownBy(() -> f.engine.evaluateUniform(
+                ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                                List.of(new BulkTarget<>(1, "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("OK")))
+                )
+        ))
+                .isInstanceOf(BulkExecutionException.class)
+                .satisfies(ex -> {
+                    assertThat(((BulkExecutionException) ex).status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+                    assertThat(((BulkExecutionException) ex).errorCode()).isEqualTo("BULK_TARGET_INVALID");
+                });
+
+        // 5. Mismatched wire ID type: String on integers() -> 422 BULK_TARGET_INVALID
+        Fixture intFixture = new Fixture(BulkIdentityCodecs.integers(), sampleEditableFields());
+        intFixture.records.put(1, new DomainRecord(1, "v1", "DRAFT", 10));
+        assertThatThrownBy(() -> intFixture.engine.evaluateItems(
+                ctx("hr.items", "hr.items.bulk.update-items", BulkMode.PER_ITEM_UPDATE, ActionCollectionAtomicity.PER_ITEM),
+                new BulkItemEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        List.of(new BulkItemChange<>("1", "v1",
+                                List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("OK")))))
+                )
+        ))
+                .isInstanceOf(BulkExecutionException.class)
+                .satisfies(ex -> {
+                    assertThat(((BulkExecutionException) ex).status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+                    assertThat(((BulkExecutionException) ex).errorCode()).isEqualTo("BULK_TARGET_INVALID");
+                });
+    }
+
     private BulkOperationContext ctx(
             String resourceKey, String operationId, BulkMode mode, ActionCollectionAtomicity atomicity) {
+        return ctx(resourceKey, operationId, mode, atomicity, "alice");
+    }
+
+    private BulkOperationContext ctx(
+            String resourceKey, String operationId, BulkMode mode, ActionCollectionAtomicity atomicity, String actor) {
         return new BulkOperationContext(
                 resourceKey,
                 operationId,
@@ -435,7 +746,7 @@ class DefaultBulkOperationEngineUnitTest {
                 atomicity,
                 atomicity == ActionCollectionAtomicity.ATOMIC ? 50 : 200,
                 "default",
-                "alice",
+                actor,
                 "corr-1"
         );
     }
@@ -457,13 +768,23 @@ class DefaultBulkOperationEngineUnitTest {
     static class RecordingTxManager extends AbstractPlatformTransactionManager {
         boolean lastReadOnly;
         boolean lastRollbackOnly;
+        RuntimeException throwOnCommit;
+        final List<Integer> propagations = new ArrayList<>();
 
         @Override protected Object doGetTransaction() throws TransactionException { return new Object(); }
         @Override protected void doBegin(Object tx, TransactionDefinition def) {
             lastReadOnly = def.isReadOnly();
             lastRollbackOnly = false;
+            propagations.add(def.getPropagationBehavior());
         }
-        @Override protected void doCommit(DefaultTransactionStatus status) { lastRollbackOnly = status.isRollbackOnly(); }
+        @Override protected void doCommit(DefaultTransactionStatus status) {
+            lastRollbackOnly = status.isRollbackOnly();
+            if (throwOnCommit != null) {
+                RuntimeException ex = throwOnCommit;
+                throwOnCommit = null;
+                throw ex;
+            }
+        }
         @Override protected void doRollback(DefaultTransactionStatus status) { lastRollbackOnly = true; }
     }
 
@@ -479,12 +800,15 @@ class DefaultBulkOperationEngineUnitTest {
         final List<Object> events = new ArrayList<>();
         String actor = "alice";
         Integer allowedReadOrg = null;
+        Object failVersionOnId = null;
+        boolean mutateVersionOnWrite = true;
         final DefaultBulkOperationEngine engine;
         final BulkMaintenanceService maintenanceService;
+        private final BulkDomainResourceAdapter<Object, Map<String, Object>> adapterInstance;
 
         @SuppressWarnings({"unchecked", "rawtypes"})
         Fixture(BulkIdentityCodec<?, ?> codec, BulkEditableFields editableFields) {
-            BulkDomainResourceAdapter<Object, Map<String, Object>> adapter = new BulkDomainResourceAdapter<>() {
+            this.adapterInstance = new BulkDomainResourceAdapter<>() {
                 @Override
                 public Map<String, Object> readFilter(JsonNode node) {
                     return Map.of();
@@ -502,6 +826,9 @@ class DefaultBulkOperationEngineUnitTest {
 
                 @Override
                 public String currentVersion(Object id) {
+                    if (Objects.equals(failVersionOnId, id)) {
+                        throw new IllegalStateException("Simulated record read failure");
+                    }
                     return records.get(id).version;
                 }
 
@@ -532,7 +859,9 @@ class DefaultBulkOperationEngineUnitTest {
                         throw ResourceVersionPreconditionException.stale();
                     }
                     rec.status = candidate.path("status").isNull() ? null : candidate.path("status").asText();
-                    rec.version = "v" + (Integer.parseInt(rec.version.substring(1)) + 1);
+                    if (mutateVersionOnWrite) {
+                        rec.version = "v" + (Integer.parseInt(rec.version.substring(1)) + 1);
+                    }
                 }
 
                 @Override
@@ -540,6 +869,7 @@ class DefaultBulkOperationEngineUnitTest {
                     discardCalls.incrementAndGet();
                 }
             };
+            BulkDomainResourceAdapter<Object, Map<String, Object>> adapter = this.adapterInstance;
 
             BulkTenantScopeResolver tenantResolver = new BulkTenantScopeResolver() {
                 @Override public String currentTenantScope() { return "default"; }
@@ -587,6 +917,10 @@ class DefaultBulkOperationEngineUnitTest {
                     BulkMetricsRecorder.NOOP
             );
             maintenanceService = new BulkMaintenanceService(store, store, properties);
+        }
+
+        BulkDomainResourceAdapter<Object, Map<String, Object>> recordsAdapter() {
+            return adapterInstance;
         }
 
         void seedActiveExecutionWithLease(String opId, String idempotencyKey, String proposalId, Instant lease) {

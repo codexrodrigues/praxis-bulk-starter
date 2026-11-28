@@ -56,4 +56,29 @@ public class BulkMaintenanceService {
         }
         return reconciled;
     }
+
+    /** Executes lease reconciliation followed by expired proposal and execution purging. */
+    public MaintenanceSummary runMaintenanceCycle() {
+        int reconciled = 0;
+        int purgedProposals = 0;
+        int purgedExecutions = 0;
+        try {
+            reconciled = reconcileExpiredLeases();
+        } catch (RuntimeException ex) {
+            log.warn("Bulk lease reconciliation failed during maintenance cycle: {}", ex.getMessage());
+        }
+        try {
+            purgedProposals = purgeExpiredProposals();
+        } catch (RuntimeException ex) {
+            log.warn("Bulk proposal purge failed during maintenance cycle: {}", ex.getMessage());
+        }
+        try {
+            purgedExecutions = purgeTerminatedExecutions();
+        } catch (RuntimeException ex) {
+            log.warn("Bulk execution purge failed during maintenance cycle: {}", ex.getMessage());
+        }
+        return new MaintenanceSummary(reconciled, purgedProposals, purgedExecutions);
+    }
+
+    public record MaintenanceSummary(int reconciledLeases, int purgedProposals, int purgedExecutions) {}
 }

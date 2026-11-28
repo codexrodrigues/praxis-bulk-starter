@@ -1,7 +1,10 @@
 package org.praxisplatform.bulk.web;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -76,7 +79,10 @@ import org.praxisplatform.uischema.bulk.BulkProposalItemResult;
 import org.praxisplatform.uischema.bulk.BulkProposalStatus;
 import org.praxisplatform.uischema.bulk.BulkProposalTotals;
 import org.praxisplatform.uischema.bulk.BulkResourceOperation;
+import org.praxisplatform.uischema.bulk.BulkResourceOperationBindings;
 import org.praxisplatform.uischema.bulk.BulkResourceOperations;
+import org.praxisplatform.uischema.capability.AvailabilityDecision;
+import org.praxisplatform.uischema.capability.CapabilityService;
 import org.praxisplatform.uischema.capability.ResourceStructuralCapabilities;
 import org.praxisplatform.uischema.dto.CursorPage;
 import org.praxisplatform.uischema.filter.dto.GenericFilterDTO;
@@ -84,7 +90,9 @@ import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
 import org.praxisplatform.uischema.rest.response.RestApiResponse;
 import org.praxisplatform.uischema.schema.CanonicalSchemaRef;
 import org.praxisplatform.uischema.service.base.BaseResourceService;
+import org.praxisplatform.uischema.service.base.DuplicateDraftResourceService;
 import org.praxisplatform.uischema.service.base.ResourceMutationContext;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
@@ -121,7 +129,7 @@ class AbstractBulkResourceControllerWebTest {
     void setUp() throws Exception {
         ctx = new AnnotationConfigWebApplicationContext();
         ctx.setServletContext(new MockServletContext());
-        ctx.register(TestMvcConfig.class, ItemsController.class);
+        ctx.register(TestMvcConfig.class, ItemsController.class, DraftItemsController.class);
         ctx.refresh();
         mockMvc = MockMvcBuilders.webAppContextSetup(ctx).build();
         fixture = ctx.getBean(WebFixture.class);
@@ -439,6 +447,46 @@ class AbstractBulkResourceControllerWebTest {
                 .andExpect(jsonPath("$.errors[0].code").value("BULK_CONCURRENCY_LIMIT"));
     }
 
+    @Test
+    void duplicateDraftBulkControllerPublishesCleanBindingsAndBothEndpointFamilies() throws Exception {
+        RequestMappingHandlerMapping mvc = ctx.getBean(RequestMappingHandlerMapping.class);
+        BulkResourceOperationBindings bindings = BulkResourceOperationBindings.from(mvc);
+        assertThat(bindings.diagnostics()).isEmpty();
+        assertThat(bindings.bulkOperations())
+                .extracting(org.praxisplatform.uischema.bulk.BulkOperationBinding::resourceKey)
+                .contains("hr.draft-items");
+
+        MvcResult evalRes = mockMvc.perform(post("/api/draft-items/bulk/update/evaluation")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "executionMode": "SYNC",
+                                  "selection": {
+                                    "mode": "EXPLICIT",
+                                    "targets": [ { "id": "1", "expectedVersion": "v1" } ]
+                                  },
+                                  "changes": [ { "field": "status", "operator": "SET", "value": "DRAFTED" } ]
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("READY"))
+                .andReturn();
+        String proposalId = mapper.readTree(evalRes.getResponse().getContentAsString())
+                .path("data").path("proposalId").asText();
+
+        mockMvc.perform(post("/api/draft-items/bulk/update")
+                        .header("Idempotency-Key", "draft-idem-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"proposalId\":\"" + proposalId + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("COMPLETED"));
+
+        mockMvc.perform(post("/api/draft-items/1/duplicate-draft"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.data.status").value("COPY_OF_1"));
+    }
+
     @Configuration
     @EnableWebMvc
     static class TestMvcConfig implements WebMvcConfigurer {
@@ -483,6 +531,16 @@ class AbstractBulkResourceControllerWebTest {
         @Bean
         BulkExceptionHandler bulkExceptionHandler() {
             return new BulkExceptionHandler();
+        }
+
+        @Bean
+        CapabilityService capabilityService() {
+            CapabilityService caps = mock(CapabilityService.class);
+            when(caps.collectionOperationAvailability(anyString(), anyString(), anyString()))
+                    .thenReturn(AvailabilityDecision.allowAll());
+            when(caps.itemOperationAvailability(anyString(), anyString(), anyString(), any()))
+                    .thenReturn(AvailabilityDecision.allowAll());
+            return caps;
         }
     }
 
@@ -567,6 +625,52 @@ class AbstractBulkResourceControllerWebTest {
                 @RequestHeader("Idempotency-Key") String idempotencyKey
         ) {
             return confirmBulkDomainCommand("approveSelected", request, idempotencyKey);
+        }
+    }
+
+    public static class DraftDto {
+        public String status;
+    }
+
+    @RestController
+    @ApiGroup("hr")
+    @ApiResource(value = "/api/draft-items", resourceKey = "hr.draft-items")
+    @BulkResourceOperations(updateSourceOperationId = "hr.draft-items.update")
+    static class DraftItemsController extends AbstractBulkDuplicateDraftResourceController<
+            ItemDto, Long, ItemFilter, ItemCreateDto, ItemUpdateDto, DraftDto> {
+
+        private final DuplicateDraftResourceService<ItemDto, Long, ItemFilter, ItemCreateDto, ItemUpdateDto, DraftDto> service;
+
+        @SuppressWarnings("unchecked")
+        DraftItemsController() {
+            this.service = mock(DuplicateDraftResourceService.class);
+            when(service.getIdFieldName()).thenReturn("id");
+            when(service.getStructuralCapabilities()).thenReturn(ResourceStructuralCapabilities.unsupported());
+            when(service.supportsDuplicateDraft()).thenReturn(true);
+            DraftDto copy = new DraftDto();
+            copy.status = "COPY_OF_1";
+            when(service.duplicateDraft(1L)).thenReturn(copy);
+        }
+
+        @Override
+        protected DuplicateDraftResourceService<ItemDto, Long, ItemFilter, ItemCreateDto, ItemUpdateDto, DraftDto> getService() {
+            return service;
+        }
+
+        @Override
+        protected Long getResponseId(ItemDto dto) {
+            return dto == null ? null : dto.id;
+        }
+
+        @Override
+        @PutMapping("/{id}")
+        @BulkResourceOperation(BulkResourceOperation.Role.UPDATE_SOURCE)
+        @Operation(operationId = "hr.draft-items.update")
+        public ResponseEntity<RestApiResponse<ItemDto>> update(
+                @PathVariable Long id,
+                @Valid @RequestBody ItemUpdateDto dto
+        ) {
+            return ResponseEntity.ok(RestApiResponse.success(new ItemDto(), null));
         }
     }
 
@@ -665,6 +769,13 @@ class AbstractBulkResourceControllerWebTest {
                     editable,
                     Map.of("hr.items.bulk-approve", (BulkDomainCommandAdapter) approveCmd)
             );
+            BulkResourceBinding<?, ?> draftBinding = new BulkResourceBinding<>(
+                    "hr.draft-items",
+                    (BulkDomainResourceAdapter) adapter,
+                    BulkIdentityCodecs.longs(),
+                    editable,
+                    Map.of()
+            );
 
             ActionDefinition approveDef = new ActionDefinition(
                     "approveSelected",
@@ -710,7 +821,15 @@ class AbstractBulkResourceControllerWebTest {
             this.engine = new DefaultBulkOperationEngine(
                     store,
                     store,
-                    key -> "hr.items".equals(key) ? Optional.of(binding) : Optional.empty(),
+                    key -> {
+                        if ("hr.items".equals(key)) {
+                            return Optional.of(binding);
+                        }
+                        if ("hr.draft-items".equals(key)) {
+                            return Optional.of(draftBinding);
+                        }
+                        return Optional.empty();
+                    },
                     tenantResolver,
                     guard,
                     new DefaultBulkIntentRedactor(mapper),

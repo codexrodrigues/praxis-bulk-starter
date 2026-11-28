@@ -1,0 +1,497 @@
+package org.praxisplatform.bulk.web;
+
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import org.praxisplatform.bulk.api.BulkOperationContext;
+import org.praxisplatform.bulk.api.BulkOperationEngine;
+import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
+import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
+import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
+import org.praxisplatform.uischema.action.ActionDefinition;
+import org.praxisplatform.uischema.action.ActionDefinitionRegistry;
+import org.praxisplatform.uischema.action.ActionScope;
+import org.praxisplatform.uischema.annotation.ApiGroup;
+import org.praxisplatform.uischema.annotation.ApiResource;
+import org.praxisplatform.uischema.annotation.BulkOperation;
+import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
+import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
+import org.praxisplatform.uischema.bulk.BulkControllerOperationIds;
+import org.praxisplatform.uischema.bulk.BulkExecution;
+import org.praxisplatform.uischema.bulk.BulkItemEvaluationRequest;
+import org.praxisplatform.uischema.bulk.BulkItemResult;
+import org.praxisplatform.uischema.bulk.BulkMode;
+import org.praxisplatform.uischema.bulk.BulkProposal;
+import org.praxisplatform.uischema.bulk.BulkProposalItemResult;
+import org.praxisplatform.uischema.bulk.BulkResourceOperation;
+import org.praxisplatform.uischema.bulk.BulkResourceOperations;
+import org.praxisplatform.uischema.bulk.BulkUniformEvaluationRequest;
+import org.praxisplatform.uischema.dto.CursorPage;
+import org.praxisplatform.uischema.filter.dto.GenericFilterDTO;
+import org.praxisplatform.uischema.openapi.BatchCanonicalOperationResolver;
+import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
+import org.praxisplatform.uischema.openapi.CanonicalOperationResolver;
+import org.springframework.core.annotation.AnnotatedElementUtils;
+import org.springframework.hateoas.Link;
+import org.springframework.hateoas.Links;
+import org.springframework.util.ClassUtils;
+import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
+
+/** Shared package-private dispatch, context resolution and HATEOAS helper for bulk controller bases. */
+final class BulkControllerSupport {
+
+    record PayloadAndLinks<T>(T payload, Links links) {}
+
+    private BulkControllerSupport() {}
+
+    static <F extends GenericFilterDTO> PayloadAndLinks<BulkProposal> evaluateUniform(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            BulkUniformEvaluationRequest<?, F> request
+    ) {
+        BulkOperationContext context = updateContext(
+                controller, bulkOperations, tenantResolver, properties, false, BulkMode.UNIFORM_UPDATE);
+        return proposalPayload(controller, bulkOperations, engine.evaluateUniform(context, request));
+    }
+
+    static PayloadAndLinks<BulkExecution> confirmUniform(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            BulkConfirmationRequest request,
+            String idempotencyKey
+    ) {
+        BulkOperationContext context = updateContext(
+                controller, bulkOperations, tenantResolver, properties, false, BulkMode.UNIFORM_UPDATE);
+        return executionPayload(controller, bulkOperations, engine.confirm(context, request, idempotencyKey));
+    }
+
+    static PayloadAndLinks<BulkProposal> evaluateItems(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            BulkItemEvaluationRequest<?> request
+    ) {
+        BulkOperationContext context = updateContext(
+                controller, bulkOperations, tenantResolver, properties, true, BulkMode.PER_ITEM_UPDATE);
+        return proposalPayload(controller, bulkOperations, engine.evaluateItems(context, request));
+    }
+
+    static PayloadAndLinks<BulkExecution> confirmItems(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            BulkConfirmationRequest request,
+            String idempotencyKey
+    ) {
+        BulkOperationContext context = updateContext(
+                controller, bulkOperations, tenantResolver, properties, true, BulkMode.PER_ITEM_UPDATE);
+        return executionPayload(controller, bulkOperations, engine.confirm(context, request, idempotencyKey));
+    }
+
+    static PayloadAndLinks<BulkProposal> getProposal(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            UUID proposalId
+    ) {
+        return proposalPayload(controller, bulkOperations, engine.getProposal(bulkResourceKey(controller), proposalId));
+    }
+
+    static PayloadAndLinks<CursorPage<BulkProposalItemResult<Object>>> getProposalResults(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            UUID proposalId,
+            int size,
+            String after
+    ) {
+        CursorPage<BulkProposalItemResult<Object>> page =
+                engine.getProposalResults(bulkResourceKey(controller), proposalId, size, after);
+        return resultsPayload(
+                controller,
+                bulkOperations,
+                page,
+                lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL_RESULTS),
+                Map.of("proposalId", proposalId),
+                after
+        );
+    }
+
+    static PayloadAndLinks<BulkExecution> getExecution(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            UUID executionId
+    ) {
+        return executionPayload(controller, bulkOperations, engine.getExecution(bulkResourceKey(controller), executionId));
+    }
+
+    static PayloadAndLinks<CursorPage<BulkItemResult<Object>>> getExecutionResults(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            UUID executionId,
+            int size,
+            String after
+    ) {
+        CursorPage<BulkItemResult<Object>> page =
+                engine.getExecutionResults(bulkResourceKey(controller), executionId, size, after);
+        return resultsPayload(
+                controller,
+                bulkOperations,
+                page,
+                lifecycleOperationId(controller, BulkResourceOperation.Role.EXECUTION_RESULTS),
+                Map.of("executionId", executionId),
+                after
+        );
+    }
+
+    static PayloadAndLinks<BulkExecution> cancelExecution(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            UUID executionId
+    ) {
+        return executionPayload(controller, bulkOperations, engine.cancelExecution(bulkResourceKey(controller), executionId));
+    }
+
+    static <P, F extends GenericFilterDTO> PayloadAndLinks<BulkProposal> evaluateDomainCommand(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            ActionDefinitionRegistry bulkActions,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            String actionId,
+            BulkCommandEvaluationRequest<P, ?, F> request
+    ) {
+        BulkOperationContext context = commandContext(
+                controller, bulkActions, tenantResolver, properties, actionId);
+        return proposalPayload(controller, bulkOperations, engine.evaluateDomainCommand(context, request));
+    }
+
+    static PayloadAndLinks<BulkExecution> confirmDomainCommand(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            ActionDefinitionRegistry bulkActions,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            String actionId,
+            BulkConfirmationRequest request,
+            String idempotencyKey
+    ) {
+        BulkOperationContext context = commandContext(
+                controller, bulkActions, tenantResolver, properties, actionId);
+        return executionPayload(controller, bulkOperations, engine.confirm(context, request, idempotencyKey));
+    }
+
+    private static BulkOperationContext updateContext(
+            Object controller,
+            CanonicalOperationResolver bulkOperations,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            boolean items,
+            BulkMode mode
+    ) {
+        Class<?> controllerClass = ClassUtils.getUserClass(controller);
+        String resourceKey = bulkResourceKey(controller);
+        String operationId = BulkControllerOperationIds.updateConfirmationId(controllerClass, items);
+        ActionCollectionAtomicity atomicity = resolveMethodAtomicity(
+                controllerClass,
+                items ? BulkResourceOperation.Role.ITEM_CONFIRMATION : BulkResourceOperation.Role.UNIFORM_CONFIRMATION
+        );
+        CanonicalOperationRef ref = resolveOperationRef(
+                controller, bulkOperations, operationId, items ? "/bulk/update-items" : "/bulk/update");
+        int maxTargets = atomicity == ActionCollectionAtomicity.ATOMIC ? atomicLimit(properties) : defaultLimit(properties);
+        return new BulkOperationContext(
+                resourceKey,
+                operationId,
+                ref,
+                mode,
+                atomicity,
+                maxTargets,
+                currentTenantScope(tenantResolver),
+                currentActor(tenantResolver),
+                currentCorrelationId(tenantResolver)
+        );
+    }
+
+    private static BulkOperationContext commandContext(
+            Object controller,
+            ActionDefinitionRegistry bulkActions,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            String actionId
+    ) {
+        if (bulkActions == null) {
+            throw new IllegalStateException("ActionDefinitionRegistry is required for bulk domain commands.");
+        }
+        String resourceKey = bulkResourceKey(controller);
+        var matches = bulkActions.findByResourceKey(resourceKey).stream()
+                .filter(action -> action.id().equals(actionId) && action.scope() == ActionScope.COLLECTION)
+                .toList();
+        if (matches.size() != 1 || matches.getFirst().operation() == null) {
+            throw new IllegalStateException("Bulk command must identify one declared collection action: " + actionId);
+        }
+        ActionDefinition action = matches.getFirst();
+        String operationId = action.operation().operationId();
+        ActionCollectionAtomicity atomicity = resolveCommandAtomicity(action);
+        int maxTargets = atomicity == ActionCollectionAtomicity.ATOMIC ? atomicLimit(properties) : defaultLimit(properties);
+        if (action.execution() != null
+                && action.execution().selection() != null
+                && action.execution().selection().maxItems() != null
+                && action.execution().selection().maxItems() > 0) {
+            maxTargets = Math.min(maxTargets, action.execution().selection().maxItems());
+        }
+        return new BulkOperationContext(
+                resourceKey,
+                operationId,
+                action.operation(),
+                BulkMode.DOMAIN_COMMAND,
+                atomicity,
+                maxTargets,
+                currentTenantScope(tenantResolver),
+                currentActor(tenantResolver),
+                currentCorrelationId(tenantResolver)
+        );
+    }
+
+    private static ActionCollectionAtomicity resolveCommandAtomicity(ActionDefinition action) {
+        ActionCollectionAtomicity fromAction = action.execution() != null && action.execution().outcome() != null
+                ? action.execution().outcome().atomicity()
+                : ActionCollectionAtomicity.PER_ITEM;
+        if (fromAction == ActionCollectionAtomicity.ATOMIC || fromAction == ActionCollectionAtomicity.PER_ITEM) {
+            return fromAction;
+        }
+        return ActionCollectionAtomicity.PER_ITEM;
+    }
+
+    private static ActionCollectionAtomicity resolveMethodAtomicity(
+            Class<?> controllerClass,
+            BulkResourceOperation.Role confirmationRole
+    ) {
+        for (Method method : controllerClass.getMethods()) {
+            BulkResourceOperation role = AnnotatedElementUtils.findMergedAnnotation(method, BulkResourceOperation.class);
+            if (role != null && role.value() == confirmationRole) {
+                BulkOperation bulkOp = AnnotatedElementUtils.findMergedAnnotation(method, BulkOperation.class);
+                if (bulkOp != null && (bulkOp.atomicity() == ActionCollectionAtomicity.ATOMIC
+                        || bulkOp.atomicity() == ActionCollectionAtomicity.PER_ITEM)) {
+                    return bulkOp.atomicity();
+                }
+            }
+        }
+        return ActionCollectionAtomicity.PER_ITEM;
+    }
+
+    private static CanonicalOperationRef resolveOperationRef(
+            Object controller,
+            CanonicalOperationResolver bulkOperations,
+            String operationId,
+            String suffix
+    ) {
+        if (bulkOperations != null) {
+            var resolved = bulkOperations.resolveByOperationId(operationId);
+            if (resolved.isPresent()) {
+                return resolved.get();
+            }
+        }
+        return new CanonicalOperationRef(
+                bulkGroup(controller), operationId, bulkResourceBasePath(controller) + suffix, "POST");
+    }
+
+    private static PayloadAndLinks<BulkProposal> proposalPayload(
+            Object controller,
+            CanonicalOperationResolver bulkOperations,
+            BulkProposal proposal
+    ) {
+        var variables = Map.<String, Object>of("proposalId", proposal.proposalId());
+        String proposalOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL);
+        String resultsOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL_RESULTS);
+        var operations = resolveBulkReadOperations(
+                controller,
+                bulkOperations,
+                List.of(proposalOpId, resultsOpId),
+                Map.of(
+                        proposalOpId, "/bulk/proposals/{proposalId}",
+                        resultsOpId, "/bulk/proposals/{proposalId}/results"
+                )
+        );
+        Links links = Links.of(
+                readLink(operations.get(proposalOpId), variables, "self", null, null),
+                readLink(operations.get(resultsOpId), variables, "results", null, null)
+        );
+        return new PayloadAndLinks<>(proposal, links);
+    }
+
+    private static PayloadAndLinks<BulkExecution> executionPayload(
+            Object controller,
+            CanonicalOperationResolver bulkOperations,
+            BulkExecution execution
+    ) {
+        var variables = Map.<String, Object>of("executionId", execution.executionId());
+        String executionOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.EXECUTION);
+        String resultsOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.EXECUTION_RESULTS);
+        String proposalOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL);
+        var operations = resolveBulkReadOperations(
+                controller,
+                bulkOperations,
+                List.of(executionOpId, resultsOpId, proposalOpId),
+                Map.of(
+                        executionOpId, "/bulk/executions/{executionId}",
+                        resultsOpId, "/bulk/executions/{executionId}/results",
+                        proposalOpId, "/bulk/proposals/{proposalId}"
+                )
+        );
+        Links links = Links.of(
+                readLink(operations.get(executionOpId), variables, "self", null, null),
+                readLink(operations.get(resultsOpId), variables, "results", null, null),
+                readLink(operations.get(proposalOpId), Map.of("proposalId", execution.proposalId()), "proposal", null, null)
+        );
+        return new PayloadAndLinks<>(execution, links);
+    }
+
+    private static <T> PayloadAndLinks<CursorPage<T>> resultsPayload(
+            Object controller,
+            CanonicalOperationResolver bulkOperations,
+            CursorPage<T> page,
+            String operationId,
+            Map<String, ?> variables,
+            String after
+    ) {
+        String fallbackSuffix = variables.containsKey("proposalId")
+                ? "/bulk/proposals/{proposalId}/results"
+                : "/bulk/executions/{executionId}/results";
+        var op = resolveBulkReadOperations(
+                controller, bulkOperations, List.of(operationId), Map.of(operationId, fallbackSuffix)).get(operationId);
+        var links = new ArrayList<Link>();
+        links.add(readLink(op, variables, "self", page.size(), after));
+        if (page.next() != null) {
+            links.add(readLink(op, variables, "next", page.size(), page.next()));
+        }
+        if (page.prev() != null) {
+            links.add(readLink(op, variables, "prev", page.size(), page.prev()));
+        }
+        return new PayloadAndLinks<>(page, Links.of(links));
+    }
+
+    private static Map<String, CanonicalOperationRef> resolveBulkReadOperations(
+            Object controller,
+            CanonicalOperationResolver bulkOperations,
+            List<String> operationIds,
+            Map<String, String> fallbackSuffixes
+    ) {
+        Set<String> uniqueIds = new LinkedHashSet<>(operationIds);
+        Map<String, CanonicalOperationRef> resolved = new LinkedHashMap<>();
+        if (bulkOperations instanceof BatchCanonicalOperationResolver batchResolver) {
+            resolved.putAll(batchResolver.resolveByOperationIdsForScope(uniqueIds, null));
+        } else if (bulkOperations != null) {
+            for (String opId : uniqueIds) {
+                bulkOperations.resolveByOperationId(opId).ifPresent(ref -> resolved.put(opId, ref));
+            }
+        }
+        String basePath = bulkResourceBasePath(controller);
+        String group = bulkGroup(controller);
+        for (String opId : uniqueIds) {
+            resolved.computeIfAbsent(opId, id -> new CanonicalOperationRef(
+                    group, id, basePath + fallbackSuffixes.getOrDefault(id, ""), "GET"));
+        }
+        return resolved;
+    }
+
+    private static Link readLink(
+            CanonicalOperationRef operation,
+            Map<String, ?> variables,
+            String rel,
+            Integer size,
+            String after
+    ) {
+        var uri = ServletUriComponentsBuilder.fromCurrentContextPath().path(operation.path());
+        if (size != null) {
+            uri.queryParam("size", size);
+        }
+        if (after != null) {
+            uri.queryParam("after", after);
+        }
+        return Link.of(uri.buildAndExpand(variables).encode().toUriString(), rel);
+    }
+
+    private static String lifecycleOperationId(Object controller, BulkResourceOperation.Role role) {
+        Class<?> userClass = ClassUtils.getUserClass(controller);
+        BulkResourceOperations declaration =
+                AnnotatedElementUtils.findMergedAnnotation(userClass, BulkResourceOperations.class);
+        if (declaration != null) {
+            String resolved = BulkControllerOperationIds.lifecycleOperationId(userClass, declaration, role);
+            if (!resolved.isBlank()) {
+                return resolved;
+            }
+        }
+        String key = bulkResourceKey(controller);
+        return switch (role) {
+            case PROPOSAL -> key + ".bulk.proposal";
+            case PROPOSAL_RESULTS -> key + ".bulk.proposal-results";
+            case EXECUTION -> key + ".bulk.execution";
+            case EXECUTION_RESULTS -> key + ".bulk.execution-results";
+            case CANCEL -> key + ".bulk.cancel";
+            default -> throw new IllegalArgumentException("Unsupported lifecycle role: " + role);
+        };
+    }
+
+    private static String bulkResourceKey(Object controller) {
+        Objects.requireNonNull(controller, "controller");
+        ApiResource resource = AnnotatedElementUtils.findMergedAnnotation(
+                ClassUtils.getUserClass(controller), ApiResource.class);
+        if (resource == null || resource.resourceKey().isBlank()) {
+            throw new IllegalStateException("@ApiResource with non-blank resourceKey is required.");
+        }
+        return resource.resourceKey().trim();
+    }
+
+    private static String bulkResourceBasePath(Object controller) {
+        ApiResource resource = AnnotatedElementUtils.findMergedAnnotation(
+                ClassUtils.getUserClass(controller), ApiResource.class);
+        return (resource == null || resource.value().length == 0) ? "" : resource.value()[0];
+    }
+
+    private static String bulkGroup(Object controller) {
+        ApiGroup group = AnnotatedElementUtils.findMergedAnnotation(
+                ClassUtils.getUserClass(controller), ApiGroup.class);
+        return (group == null || group.value().isBlank()) ? "default" : group.value().trim();
+    }
+
+    private static String currentTenantScope(BulkTenantScopeResolver resolver) {
+        return resolver != null ? resolver.currentTenantScope() : "default";
+    }
+
+    private static String currentActor(BulkTenantScopeResolver resolver) {
+        return resolver != null ? resolver.currentActor() : "anonymous";
+    }
+
+    private static String currentCorrelationId(BulkTenantScopeResolver resolver) {
+        return resolver != null ? resolver.currentCorrelationId() : null;
+    }
+
+    private static int defaultLimit(PraxisBulkProperties properties) {
+        return properties != null ? properties.getDefaultMaxTargets() : 200;
+    }
+
+    private static int atomicLimit(PraxisBulkProperties properties) {
+        return properties != null ? properties.getAtomicMaxTargets() : 50;
+    }
+}

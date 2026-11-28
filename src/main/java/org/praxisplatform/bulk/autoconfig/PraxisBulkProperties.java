@@ -34,9 +34,11 @@ public class PraxisBulkProperties {
     private int maxConcurrentGlobal = 50;
     private int maintenanceBatchSize = 500;
     private String instanceId = "";
+    private boolean trustTenantHeaders = false;
     private Map<String, OperationOverride> operations = new LinkedHashMap<>();
     private FlywayProperties flyway = new FlywayProperties();
     private DataSourceProperties datasource = new DataSourceProperties();
+    private MaintenanceProperties maintenance = new MaintenanceProperties();
 
     public boolean isEnabled() { return enabled; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -89,6 +91,9 @@ public class PraxisBulkProperties {
     public String getInstanceId() { return instanceId; }
     public void setInstanceId(String instanceId) { this.instanceId = instanceId == null ? "" : instanceId.trim(); }
 
+    public boolean isTrustTenantHeaders() { return trustTenantHeaders; }
+    public void setTrustTenantHeaders(boolean trustTenantHeaders) { this.trustTenantHeaders = trustTenantHeaders; }
+
     public Map<String, OperationOverride> getOperations() { return operations; }
     public void setOperations(Map<String, OperationOverride> operations) {
         this.operations = operations == null ? new LinkedHashMap<>() : operations;
@@ -100,6 +105,26 @@ public class PraxisBulkProperties {
     public DataSourceProperties getDatasource() { return datasource; }
     public void setDatasource(DataSourceProperties datasource) {
         this.datasource = datasource == null ? new DataSourceProperties() : datasource;
+    }
+
+    public MaintenanceProperties getMaintenance() { return maintenance; }
+    public void setMaintenance(MaintenanceProperties maintenance) {
+        this.maintenance = maintenance == null ? new MaintenanceProperties() : maintenance;
+    }
+
+    public static class MaintenanceProperties {
+        private boolean scheduleEnabled = false;
+        private Duration fixedDelay = Duration.ofMinutes(5);
+
+        public boolean isScheduleEnabled() { return scheduleEnabled; }
+        public void setScheduleEnabled(boolean scheduleEnabled) { this.scheduleEnabled = scheduleEnabled; }
+
+        public Duration getFixedDelay() { return fixedDelay; }
+        public void setFixedDelay(Duration fixedDelay) {
+            this.fixedDelay = (fixedDelay == null || fixedDelay.isNegative() || fixedDelay.isZero())
+                    ? Duration.ofMinutes(5)
+                    : fixedDelay;
+        }
     }
 
     public static class OperationOverride {

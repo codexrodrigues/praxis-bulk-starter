@@ -3,12 +3,18 @@ package org.praxisplatform.bulk.autoconfig;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.praxisplatform.bulk.api.BulkOperationEngine;
 import org.praxisplatform.bulk.engine.BulkMaintenanceService;
 import org.praxisplatform.bulk.engine.BulkMetricsRecorder;
@@ -43,6 +49,7 @@ import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
 import org.praxisplatform.uischema.schema.SchemaReferenceResolver;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -52,6 +59,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplicat
 import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.DependsOn;
@@ -82,7 +90,7 @@ public class PraxisBulkAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public BulkTenantScopeResolver bulkTenantScopeResolver() {
+    public BulkTenantScopeResolver bulkTenantScopeResolver(PraxisBulkProperties properties) {
         boolean securityPresent = ClassUtils.isPresent(
                 "org.springframework.security.core.context.SecurityContextHolder",
                 PraxisBulkAutoConfiguration.class.getClassLoader()
@@ -91,7 +99,8 @@ public class PraxisBulkAutoConfiguration {
                 "org.springframework.web.context.request.RequestContextHolder",
                 PraxisBulkAutoConfiguration.class.getClassLoader()
         );
-        return new DefaultBulkTenantScopeResolver(securityPresent, webPresent);
+        return new DefaultBulkTenantScopeResolver(
+                securityPresent, webPresent, properties.isTrustTenantHeaders());
     }
 
     @Bean
@@ -159,6 +168,7 @@ public class PraxisBulkAutoConfiguration {
                     .dataSource(bulkDs)
                     .locations("classpath:db/bulk/migration/" + vendorDir)
                     .table("praxis_bulk_flyway_history")
+                    .baselineVersion("0")
                     .baselineOnMigrate(true)
                     .cleanDisabled(properties.getFlyway().isCleanDisabled());
             if (dialect.schema() != null) {
@@ -309,6 +319,19 @@ public class PraxisBulkAutoConfiguration {
         return new BulkExceptionHandler();
     }
 
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(prefix = "praxis.bulk.maintenance", name = "schedule-enabled", havingValue = "true")
+    static class MaintenanceSchedulerConfiguration {
+        @Bean
+        @ConditionalOnMissingBean
+        public BulkMaintenanceScheduler bulkMaintenanceScheduler(
+                BulkMaintenanceService maintenanceService,
+                PraxisBulkProperties properties
+        ) {
+            return new BulkMaintenanceScheduler(maintenanceService, properties.getMaintenance().getFixedDelay());
+        }
+    }
+
     private static DataSource resolveBulkDataSource(ListableBeanFactory beanFactory) {
         if (beanFactory.containsBean("bulkDataSource")) {
             return beanFactory.getBean("bulkDataSource", DataSource.class);
@@ -328,7 +351,19 @@ public class PraxisBulkAutoConfiguration {
 
     private static PlatformTransactionManager resolveHostTransactionManager(ListableBeanFactory beanFactory) {
         String[] names = beanFactory.getBeanNamesForType(PlatformTransactionManager.class, true, false);
-        String candidate = null;
+        if (beanFactory instanceof ConfigurableListableBeanFactory configurable) {
+            for (String name : names) {
+                if ("bulkTransactionManager".equals(name)) {
+                    continue;
+                }
+                if (configurable.containsBeanDefinition(name)
+                        && configurable.getBeanDefinition(name).isPrimary()) {
+                    return beanFactory.getBean(name, PlatformTransactionManager.class);
+                }
+            }
+        }
+        String fallback = null;
+        String configFallback = null;
         for (String name : names) {
             if ("bulkTransactionManager".equals(name)) {
                 continue;
@@ -336,12 +371,17 @@ public class PraxisBulkAutoConfiguration {
             if ("transactionManager".equals(name)) {
                 return beanFactory.getBean(name, PlatformTransactionManager.class);
             }
-            if (candidate == null) {
-                candidate = name;
+            if ("configTransactionManager".equals(name)) {
+                configFallback = name;
+            } else if (fallback == null) {
+                fallback = name;
             }
         }
-        if (candidate != null) {
-            return beanFactory.getBean(candidate, PlatformTransactionManager.class);
+        if (fallback != null) {
+            return beanFactory.getBean(fallback, PlatformTransactionManager.class);
+        }
+        if (configFallback != null) {
+            return beanFactory.getBean(configFallback, PlatformTransactionManager.class);
         }
         if (beanFactory.getBeanNamesForType(DataSource.class, true, false).length > 0) {
             for (String dsName : beanFactory.getBeanNamesForType(DataSource.class, true, false)) {
@@ -364,19 +404,81 @@ public class PraxisBulkAutoConfiguration {
 
     public record BulkFlywayMigrationResult(int migrationsExecuted) {}
 
+    public static final class BulkMaintenanceScheduler implements SmartLifecycle {
+
+        private static final Logger log = LoggerFactory.getLogger(BulkMaintenanceScheduler.class);
+
+        private final BulkMaintenanceService maintenanceService;
+        private final long delayMillis;
+        private final AtomicBoolean running = new AtomicBoolean(false);
+        private ScheduledExecutorService executor;
+
+        public BulkMaintenanceScheduler(BulkMaintenanceService maintenanceService, Duration fixedDelay) {
+            this.maintenanceService = maintenanceService;
+            long rawMillis = fixedDelay == null ? Duration.ofMinutes(5).toMillis() : fixedDelay.toMillis();
+            this.delayMillis = Math.max(1_000L, rawMillis);
+        }
+
+        @Override
+        public void start() {
+            if (!running.compareAndSet(false, true)) {
+                return;
+            }
+            ScheduledExecutorService pool = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "praxis-bulk-maintenance");
+                thread.setDaemon(true);
+                return thread;
+            });
+            this.executor = pool;
+            pool.scheduleWithFixedDelay(this::runSafely, delayMillis, delayMillis, TimeUnit.MILLISECONDS);
+        }
+
+        private void runSafely() {
+            if (!running.get()) {
+                return;
+            }
+            try {
+                maintenanceService.runMaintenanceCycle();
+            } catch (Throwable ex) {
+                log.warn("Unexpected error during scheduled bulk maintenance: {}", ex.getMessage());
+            }
+        }
+
+        @Override
+        public void stop() {
+            running.set(false);
+            ScheduledExecutorService pool = this.executor;
+            this.executor = null;
+            if (pool != null) {
+                pool.shutdownNow();
+            }
+        }
+
+        @Override
+        public boolean isRunning() {
+            return running.get();
+        }
+    }
+
     private static final class DefaultBulkTenantScopeResolver implements BulkTenantScopeResolver {
 
         private final boolean securityPresent;
         private final boolean webPresent;
+        private final boolean trustTenantHeaders;
 
-        private DefaultBulkTenantScopeResolver(boolean securityPresent, boolean webPresent) {
+        private DefaultBulkTenantScopeResolver(
+                boolean securityPresent,
+                boolean webPresent,
+                boolean trustTenantHeaders
+        ) {
             this.securityPresent = securityPresent;
             this.webPresent = webPresent;
+            this.trustTenantHeaders = trustTenantHeaders;
         }
 
         @Override
         public String currentTenantScope() {
-            if (webPresent) {
+            if (trustTenantHeaders && webPresent) {
                 var attrs = RequestContextHolder.getRequestAttributes();
                 if (attrs instanceof ServletRequestAttributes servletAttrs) {
                     String realm = servletAttrs.getRequest().getHeader("X-Tenant-Realm");
@@ -407,7 +509,8 @@ public class PraxisBulkAutoConfiguration {
                 if (attrs instanceof ServletRequestAttributes servletAttrs) {
                     String correlation = servletAttrs.getRequest().getHeader("X-Correlation-ID");
                     if (StringUtils.hasText(correlation)) {
-                        return correlation.trim();
+                        String trimmed = correlation.trim();
+                        return trimmed.length() > 128 ? trimmed.substring(0, 128) : trimmed;
                     }
                 }
             }

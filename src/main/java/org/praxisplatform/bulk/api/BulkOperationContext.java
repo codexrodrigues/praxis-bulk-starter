@@ -41,7 +41,12 @@ public record BulkOperationContext(
         if (actor == null || actor.isBlank()) {
             throw new IllegalArgumentException("actor must not be blank");
         }
-        correlationId = (correlationId == null || correlationId.isBlank()) ? null : correlationId.trim();
+        if (correlationId == null || correlationId.isBlank()) {
+            correlationId = null;
+        } else {
+            String trimmed = correlationId.trim();
+            correlationId = trimmed.length() > 128 ? trimmed.substring(0, 128) : trimmed;
+        }
     }
 
     public BulkOperationContext(

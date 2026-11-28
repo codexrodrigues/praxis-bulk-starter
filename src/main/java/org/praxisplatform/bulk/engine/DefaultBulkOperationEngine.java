@@ -379,6 +379,12 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         Set<ID> domainAllowedIds = null;
 
         if (selection.mode() == BulkSelectionMode.QUERY) {
+            if (context.mode() != BulkMode.UNIFORM_UPDATE
+                    || context.atomicity() != org.praxisplatform.uischema.action.ActionCollectionAtomicity.PER_ITEM) {
+                throw BulkExecutionException.invalid(
+                        "BULK_SELECTION_MODE_UNSUPPORTED",
+                        "QUERY selection is only supported for UNIFORM_UPDATE with PER_ITEM atomicity.");
+            }
             F filter = selection.filter() instanceof JsonNode node
                     ? domain.readFilter(node)
                     : selection.filter();
@@ -386,10 +392,16 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             if (selection.excludedIds() != null) {
                 for (Object rawExcluded : selection.excludedIds()) {
                     Object wire = toWireIdentity(codec, rawExcluded);
-                    excludedIds.add(codec.decode(wire));
+                    try {
+                        excludedIds.add(codec.decode(wire));
+                    } catch (RuntimeException ex) {
+                        throw BulkExecutionException.invalid(
+                                "BULK_TARGET_INVALID",
+                                nonNullString(ex.getMessage(), "Excluded target identity is invalid."));
+                    }
                 }
             }
-            List<ID> selected = domain.selectBulkIdentities(filter, null, excludedIds, maxTargets);
+            List<ID> selected = domain.selectBulkIdentities(filter, null, excludedIds, maxTargets + 1);
             if (selected.size() > maxTargets) {
                 throw BulkExecutionException.invalid(
                         "BULK_TARGET_LIMIT_EXCEEDED",
@@ -397,8 +409,12 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             }
             for (ID domainId : selected) {
                 Object wire = codec.encode(domainId);
-                String version = domain.currentVersion(domainId);
-                normalizedTargets.add(new NormalizedTarget<>(domainId, wire, version, null));
+                try {
+                    String version = domain.currentVersion(domainId);
+                    normalizedTargets.add(new NormalizedTarget<>(domainId, wire, version, null));
+                } catch (Throwable versionError) {
+                    normalizedTargets.add(new NormalizedTarget<>(domainId, wire, null, versionError));
+                }
             }
         } else {
             if (selection.targets().size() > maxTargets) {
@@ -407,7 +423,6 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                         "Explicit selection exceeds maximum limit of " + maxTargets + ".");
             }
             List<ID> requestedIds = new ArrayList<>(selection.targets().size());
-            Map<Integer, RuntimeException> decodeFailures = new LinkedHashMap<>();
             for (int i = 0; i < selection.targets().size(); i++) {
                 BulkTarget<?> rawTarget = selection.targets().get(i);
                 Object wire = toWireIdentity(codec, rawTarget.id());
@@ -416,7 +431,9 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     requestedIds.add(domainId);
                     normalizedTargets.add(new NormalizedTarget<>(domainId, codec.encode(domainId), rawTarget.expectedVersion(), null));
                 } catch (RuntimeException decodeEx) {
-                    normalizedTargets.add(new NormalizedTarget<>(null, wire, rawTarget.expectedVersion(), decodeEx));
+                    throw BulkExecutionException.invalid(
+                            "BULK_TARGET_INVALID",
+                            nonNullString(decodeEx.getMessage(), "Target identity is invalid."));
                 }
             }
             if (!requestedIds.isEmpty()) {
@@ -497,8 +514,9 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 normalized.add(new NormalizedItemChange<>(
                         domainId, codec.encode(domainId), item.expectedVersion(), item.changes(), null));
             } catch (RuntimeException decodeEx) {
-                normalized.add(new NormalizedItemChange<>(
-                        null, wire, item.expectedVersion(), item.changes(), decodeEx));
+                throw BulkExecutionException.invalid(
+                        "BULK_TARGET_INVALID",
+                        nonNullString(decodeEx.getMessage(), "Target identity is invalid."));
             }
         }
         Set<ID> domainAllowedIds = requestedIds.isEmpty()
@@ -572,6 +590,15 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         authorizationGuard.checkOperationAllowed(context);
 
         UUID proposalId = parseUuid(request.proposalId(), "proposalId");
+        proposalStore.findProposal(context.tenantScope(), context.resourceKey(), proposalId)
+                .ifPresent(existingProposal -> authorizationGuard.checkConfirmAllowed(
+                        context.tenantScope(),
+                        context.resourceKey(),
+                        existingProposal.operationId(),
+                        existingProposal.actor(),
+                        context.actor()
+                ));
+
         Instant now = Instant.now();
         Instant leaseExpiresAt = now.plus(properties.getExecutionLeaseDuration());
 
@@ -591,12 +618,31 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         );
 
         return switch (reservation) {
-            case ConfirmReservation.IdempotentReplay replay -> replay.existingExecution().toPublicExecution();
-            case ConfirmReservation.IdempotencyKeyConflict conflict -> throw BulkExecutionException.conflict(
-                    "BULK_IDEMPOTENCY_KEY_CONFLICT",
-                    "Idempotency-Key already used for a different bulk proposal.",
-                    Map.of("existingExecutionId", conflict.existingExecutionId().toString())
-            );
+            case ConfirmReservation.IdempotentReplay replay -> {
+                StoredBulkExecution existing = replay.existingExecution();
+                authorizationGuard.checkReadAllowed(
+                        context.tenantScope(),
+                        context.resourceKey(),
+                        existing.operationId(),
+                        existing.actor(),
+                        context.actor()
+                );
+                yield existing.toPublicExecution();
+            }
+            case ConfirmReservation.IdempotencyKeyConflict conflict -> {
+                boolean sameActor = executionStore.findExecution(
+                                context.tenantScope(), context.resourceKey(), conflict.existingExecutionId())
+                        .map(existing -> Objects.equals(existing.actor(), context.actor()))
+                        .orElse(false);
+                Map<String, Object> metadata = sameActor
+                        ? Map.of("existingExecutionId", conflict.existingExecutionId().toString())
+                        : Map.of();
+                throw BulkExecutionException.conflict(
+                        "BULK_IDEMPOTENCY_KEY_CONFLICT",
+                        "Idempotency-Key already used for a different bulk proposal.",
+                        metadata
+                );
+            }
             case ConfirmReservation.ConcurrencyLimitExceeded limit -> throw BulkExecutionException.tooManyRequests(
                     (limit.globalLimit() ? "Global" : "Tenant")
                             + " active bulk execution limit exceeded ("
@@ -622,9 +668,6 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
     ) {
         StoredBulkProposal proposal = reserved.proposal();
         StoredBulkExecution execution = reserved.execution();
-        BulkResourceBinding<ID, F> binding = (BulkResourceBinding<ID, F>) requireBinding(context.resourceKey());
-        BulkExecutor executor = requireExecutor(proposal.executionMode());
-
         long startNanos = System.nanoTime();
         publishEvent(new BulkExecutionStartedEvent(
                 execution.executionId(),
@@ -640,7 +683,15 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 execution.createdAt()
         ));
 
-        BulkExecution result = executor.execute(context, binding, proposal, execution);
+        BulkExecution result;
+        try {
+            BulkResourceBinding<ID, F> binding = (BulkResourceBinding<ID, F>) requireBinding(context.resourceKey());
+            BulkExecutor executor = requireExecutor(proposal.executionMode());
+            result = executor.execute(context, binding, proposal, execution);
+        } catch (Throwable unexpected) {
+            markInterruptedForReconciliation(execution);
+            throw unexpected;
+        }
         metricsRecorder.recordExecution(
                 execution.resourceKey(),
                 execution.mode(),
@@ -666,6 +717,38 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 Instant.now()
         ));
         return result;
+    }
+
+    private void markInterruptedForReconciliation(StoredBulkExecution execution) {
+        try {
+            var current = executionStore.findExecution(
+                    execution.tenantScope(), execution.resourceKey(), execution.executionId()).orElse(execution);
+            if (current.status().terminal()) {
+                return;
+            }
+            Instant updatedAt = Instant.now();
+            if (updatedAt.isBefore(current.createdAt())) {
+                updatedAt = current.createdAt();
+            }
+            executionStore.updateExecution(
+                    current.executionId(),
+                    org.praxisplatform.uischema.bulk.BulkExecutionStatus.RECONCILIATION_REQUIRED,
+                    current.totals(),
+                    List.of(new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
+                            "BULK_EXECUTION_INTERRUPTED",
+                            "Bulk execution failed unexpectedly; reconciliation required.",
+                            null,
+                            Map.of()
+                    )),
+                    current.batchJobExecutionId(),
+                    null,
+                    updatedAt,
+                    null
+            );
+        } catch (RuntimeException ignored) {
+            // Preserve original exception when recovery update also fails.
+        }
     }
 
     @Override
@@ -840,10 +923,13 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         if (raw == null) {
             throw BulkExecutionException.invalid("BULK_TARGET_INVALID", "Target id must not be null.");
         }
-        if (raw instanceof String || raw instanceof Integer) {
-            return raw;
+        try {
+            return codec.readWire(mapper.valueToTree(raw));
+        } catch (RuntimeException ex) {
+            throw BulkExecutionException.invalid(
+                    "BULK_TARGET_INVALID",
+                    nonNullString(ex.getMessage(), "Target identity does not match expected wire format."));
         }
-        return codec.readWire(mapper.valueToTree(raw));
     }
 
     private int effectiveMaxTargets(BulkOperationContext context) {
@@ -929,7 +1015,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             ID domainId,
             Object wireId,
             String expectedVersion,
-            RuntimeException decodeError
+            Throwable decodeError
     ) {}
 
     private record NormalizedItemChange<ID>(
