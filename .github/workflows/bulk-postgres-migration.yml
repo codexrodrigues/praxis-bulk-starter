@@ -1,0 +1,35 @@
+name: Bulk PostgreSQL Migration and Concurrency Proof
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  postgres_proof:
+    name: Flyway migration and concurrency integration tests (Postgres 17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: praxis_bulk_test
+          POSTGRES_USER: praxis
+          POSTGRES_PASSWORD: praxis
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U praxis -d praxis_bulk_test" --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Run JdbcBulkStorePostgresIT
+        env:
+          POSTGRES_TEST_URL: jdbc:postgresql://localhost:5432/praxis_bulk_test
+          POSTGRES_TEST_USER: praxis
+          POSTGRES_TEST_PASSWORD: praxis
+        run: mvn -B -Dtest=JdbcBulkStorePostgresIT test

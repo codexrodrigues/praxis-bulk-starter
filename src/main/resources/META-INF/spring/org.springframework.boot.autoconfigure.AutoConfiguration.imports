@@ -1,0 +1,2 @@
+org.praxisplatform.bulk.autoconfig.BulkDataSourceIsolationAutoConfiguration
+org.praxisplatform.bulk.autoconfig.PraxisBulkAutoConfiguration

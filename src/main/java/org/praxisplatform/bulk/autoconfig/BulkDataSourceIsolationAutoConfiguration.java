@@ -1,0 +1,244 @@
+package org.praxisplatform.bulk.autoconfig;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import java.net.URI;
+import java.util.Locale;
+import java.util.Objects;
+import javax.sql.DataSource;
+import org.springframework.beans.BeansException;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Condition;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
+import org.springframework.core.env.Environment;
+import org.springframework.core.type.AnnotatedTypeMetadata;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.util.StringUtils;
+
+/**
+ * Zero-boilerplate isolated {@link DataSource} auto-configuration for {@code praxis-bulk-starter},
+ * activated exclusively when {@code praxis.bulk.datasource.url} is configured (and not disabled via
+ * {@code praxis.bulk.datasource.isolation.enabled=false}). Mirrors {@code ConfigDataSourceIsolationAutoConfiguration}
+ * while keeping {@code spring.datasource.*} and {@code @Primary} host beans intact.
+ */
+@AutoConfiguration(
+        afterName = {
+                "org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration",
+                "org.springframework.boot.autoconfigure.jdbc.JdbcTemplateAutoConfiguration",
+                "org.springframework.boot.autoconfigure.jdbc.DataSourceTransactionManagerAutoConfiguration",
+                "org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration"
+        },
+        beforeName = {
+                "org.praxisplatform.bulk.autoconfig.PraxisBulkAutoConfiguration"
+        }
+)
+@ConditionalOnClass({DataSource.class, HikariDataSource.class, JdbcTemplate.class})
+@Conditional(BulkDataSourceIsolationAutoConfiguration.IsolationCondition.class)
+@EnableConfigurationProperties(PraxisBulkProperties.class)
+public class BulkDataSourceIsolationAutoConfiguration {
+
+    @Bean
+    static BeanFactoryPostProcessor bulkDataSourcePrimaryFallbackPostProcessor() {
+        return BulkDataSourceIsolationAutoConfiguration::ensureNonBulkPrimaryWhenNeeded;
+    }
+
+    @Bean(name = "bulkDataSource", destroyMethod = "close")
+    @ConditionalOnMissingBean(name = "bulkDataSource")
+    public HikariDataSource bulkDataSource(
+            PraxisBulkProperties rootProperties,
+            Environment environment
+    ) {
+        PraxisBulkProperties.DataSourceProperties props = rootProperties.getDatasource();
+        String url = requireNonBlank(props.getUrl(), "praxis.bulk.datasource.url");
+        if (props.isRequirePostgresql()
+                && !url.toLowerCase(Locale.ROOT).startsWith("jdbc:postgresql:")) {
+            throw new IllegalStateException(
+                    "praxis.bulk.datasource.url must point to PostgreSQL when require-postgresql=true.");
+        }
+        if (props.isFailIfMatchesPrimary()) {
+            verifyDistinctFromPrimary(props, rootProperties, environment, url);
+        }
+
+        HikariConfig hikari = new HikariConfig();
+        hikari.setPoolName(StringUtils.hasText(props.getPoolName()) ? props.getPoolName() : "praxis-bulk");
+        hikari.setJdbcUrl(url);
+        if (StringUtils.hasText(props.getUsername())) {
+            hikari.setUsername(props.getUsername());
+        }
+        if (props.getPassword() != null) {
+            hikari.setPassword(props.getPassword());
+        }
+        if (StringUtils.hasText(props.getDriverClassName())) {
+            hikari.setDriverClassName(props.getDriverClassName());
+        }
+        String effectiveSchema = StringUtils.hasText(props.getSchema())
+                ? props.getSchema()
+                : rootProperties.getSchema();
+        if (StringUtils.hasText(effectiveSchema)) {
+            hikari.setSchema(effectiveSchema.trim());
+        }
+        hikari.setMaximumPoolSize(Math.max(1, props.getMaximumPoolSize()));
+        hikari.setMinimumIdle(Math.max(0, Math.min(props.getMinimumIdle(), hikari.getMaximumPoolSize())));
+        hikari.setConnectionTimeout(Math.max(250L, props.getConnectionTimeoutMs()));
+        hikari.setValidationTimeout(Math.max(250L, props.getValidationTimeoutMs()));
+        return new HikariDataSource(hikari);
+    }
+
+    @Bean(name = "bulkJdbcTemplate")
+    @ConditionalOnMissingBean(name = "bulkJdbcTemplate")
+    public JdbcTemplate bulkJdbcTemplate(@Qualifier("bulkDataSource") DataSource bulkDataSource) {
+        return new JdbcTemplate(bulkDataSource);
+    }
+
+    @Bean(name = "bulkNamedParameterJdbcTemplate")
+    @ConditionalOnMissingBean(name = "bulkNamedParameterJdbcTemplate")
+    public NamedParameterJdbcTemplate bulkNamedParameterJdbcTemplate(
+            @Qualifier("bulkJdbcTemplate") JdbcTemplate bulkJdbcTemplate
+    ) {
+        return new NamedParameterJdbcTemplate(bulkJdbcTemplate);
+    }
+
+    @Bean(name = "bulkTransactionManager")
+    @ConditionalOnMissingBean(name = "bulkTransactionManager")
+    public PlatformTransactionManager bulkTransactionManager(
+            @Qualifier("bulkDataSource") DataSource bulkDataSource
+    ) {
+        return new DataSourceTransactionManager(bulkDataSource);
+    }
+
+    static void ensureNonBulkPrimaryWhenNeeded(ConfigurableListableBeanFactory beanFactory)
+            throws BeansException {
+        markNonBulkPrimary(beanFactory, DataSource.class, "dataSource", "bulkDataSource");
+        markNonBulkPrimary(beanFactory, JdbcTemplate.class, "jdbcTemplate", "bulkJdbcTemplate");
+        markNonBulkPrimary(
+                beanFactory,
+                NamedParameterJdbcTemplate.class,
+                "namedParameterJdbcTemplate",
+                "bulkNamedParameterJdbcTemplate"
+        );
+        markNonBulkPrimary(
+                beanFactory,
+                PlatformTransactionManager.class,
+                "transactionManager",
+                "bulkTransactionManager"
+        );
+    }
+
+    private static void markNonBulkPrimary(
+            ConfigurableListableBeanFactory beanFactory,
+            Class<?> beanType,
+            String preferredPrimaryName,
+            String bulkBeanName
+    ) {
+        String[] names = beanFactory.getBeanNamesForType(beanType, true, false);
+        if (names.length < 2) {
+            return;
+        }
+        boolean hasPrimary = false;
+        String fallbackCandidate = null;
+        int nonBulkCount = 0;
+        for (String name : names) {
+            if (!beanFactory.containsBeanDefinition(name)) {
+                continue;
+            }
+            BeanDefinition bd = beanFactory.getBeanDefinition(name);
+            if (bd.isPrimary()) {
+                hasPrimary = true;
+            }
+            if (!bulkBeanName.equals(name)) {
+                nonBulkCount++;
+                if (preferredPrimaryName.equals(name) || fallbackCandidate == null) {
+                    fallbackCandidate = name;
+                }
+            }
+        }
+        if (!hasPrimary && nonBulkCount > 0 && fallbackCandidate != null) {
+            beanFactory.getBeanDefinition(fallbackCandidate).setPrimary(true);
+        }
+    }
+
+    private static void verifyDistinctFromPrimary(
+            PraxisBulkProperties.DataSourceProperties props,
+            PraxisBulkProperties rootProperties,
+            Environment environment,
+            String bulkUrl
+    ) {
+        String primaryUrl = environment.getProperty("spring.datasource.url");
+        if (!StringUtils.hasText(primaryUrl)) {
+            return;
+        }
+        String primaryUser = trimToNull(environment.getProperty("spring.datasource.username"));
+        String bulkUser = trimToNull(props.getUsername());
+        String primarySchema = trimToNull(environment.getProperty("spring.jpa.properties.hibernate.default_schema"));
+        String bulkSchema = trimToNull(
+                StringUtils.hasText(props.getSchema()) ? props.getSchema() : rootProperties.getSchema());
+
+        if (normalizeTarget(primaryUrl.trim()).equals(normalizeTarget(bulkUrl.trim()))
+                && Objects.equals(primaryUser, bulkUser)
+                && Objects.equals(primarySchema, bulkSchema)) {
+            throw new IllegalStateException(
+                    "praxis.bulk.datasource must target an isolated database, schema, or role distinct from spring.datasource.");
+        }
+    }
+
+    static String normalizeTarget(String jdbcUrl) {
+        if (!jdbcUrl.startsWith("jdbc:")) {
+            return jdbcUrl.toLowerCase(Locale.ROOT);
+        }
+        String stripped = jdbcUrl.substring("jdbc:".length());
+        try {
+            URI uri = URI.create(stripped);
+            if (uri.getScheme() != null && uri.getHost() != null) {
+                int port = uri.getPort();
+                String portPart = port > 0 ? ":" + port : "";
+                String path = uri.getPath() == null ? "" : uri.getPath();
+                return (uri.getScheme() + "://" + uri.getHost() + portPart + path).toLowerCase(Locale.ROOT);
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Subprotocols such as jdbc:h2:mem:db are not RFC-2396 hierarchical URIs.
+        }
+        int queryIdx = jdbcUrl.indexOf(';');
+        if (queryIdx < 0) {
+            queryIdx = jdbcUrl.indexOf('?');
+        }
+        String base = queryIdx >= 0 ? jdbcUrl.substring(0, queryIdx) : jdbcUrl;
+        return base.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String requireNonBlank(String value, String propertyName) {
+        if (!StringUtils.hasText(value)) {
+            throw new IllegalStateException(propertyName + " must not be blank.");
+        }
+        return value.trim();
+    }
+
+    private static String trimToNull(String value) {
+        return StringUtils.hasText(value) ? value.trim() : null;
+    }
+
+    static final class IsolationCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            Environment env = context.getEnvironment();
+            boolean bulkEnabled = env.getProperty("praxis.bulk.enabled", Boolean.class, true);
+            boolean isolationEnabled =
+                    env.getProperty("praxis.bulk.datasource.isolation.enabled", Boolean.class, true);
+            return bulkEnabled
+                    && isolationEnabled
+                    && StringUtils.hasText(env.getProperty("praxis.bulk.datasource.url"));
+        }
+    }
+}

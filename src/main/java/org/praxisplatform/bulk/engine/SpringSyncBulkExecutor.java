@@ -1,0 +1,526 @@
+package org.praxisplatform.bulk.engine;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import org.praxisplatform.bulk.api.BulkExecutionException;
+import org.praxisplatform.bulk.api.BulkOperationContext;
+import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
+import org.praxisplatform.bulk.model.StoredBulkExecution;
+import org.praxisplatform.bulk.model.StoredBulkExecutionItem;
+import org.praxisplatform.bulk.model.StoredBulkProposal;
+import org.praxisplatform.bulk.model.StoredBulkProposalItem;
+import org.praxisplatform.bulk.spi.BulkAtomicCommandHandler;
+import org.praxisplatform.bulk.spi.BulkAuthorizationGuard;
+import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
+import org.praxisplatform.bulk.spi.BulkExecutionStore;
+import org.praxisplatform.bulk.spi.BulkExecutor;
+import org.praxisplatform.bulk.spi.BulkProposalStore;
+import org.praxisplatform.bulk.spi.BulkResourceBinding;
+import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
+import org.praxisplatform.uischema.bulk.BulkDomainCommandAdapter;
+import org.praxisplatform.uischema.bulk.BulkExecution;
+import org.praxisplatform.uischema.bulk.BulkExecutionMode;
+import org.praxisplatform.uischema.bulk.BulkExecutionStatus;
+import org.praxisplatform.uischema.bulk.BulkExecutionTotals;
+import org.praxisplatform.uischema.bulk.BulkIdentityCodec;
+import org.praxisplatform.uischema.bulk.BulkItemStatus;
+import org.praxisplatform.uischema.bulk.BulkMode;
+import org.praxisplatform.uischema.bulk.BulkProposalItemResult;
+import org.praxisplatform.uischema.command.ResourceCommandErrorCategory;
+import org.praxisplatform.uischema.command.ResourceCommandMessage;
+import org.praxisplatform.uischema.service.base.ResourceMutationContext;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/**
+ * Synchronous Spring executor using {@link PlatformTransactionManager} directly:
+ * {@code PROPAGATION_REQUIRES_NEW} + incremental receipt persistence for {@code PER_ITEM}, and
+ * {@code PROPAGATION_REQUIRED} + complete rollback handling for {@code ATOMIC}.
+ */
+public class SpringSyncBulkExecutor implements BulkExecutor {
+
+    private static final int STREAM_BATCH_SIZE = 250;
+
+    private final PlatformTransactionManager hostTransactionManager;
+    private final BulkProposalStore proposalStore;
+    private final BulkExecutionStore executionStore;
+    private final BulkAuthorizationGuard authorizationGuard;
+    private final BulkDiagnosticTranslator diagnosticTranslator;
+    private final PraxisBulkProperties properties;
+
+    public SpringSyncBulkExecutor(
+            PlatformTransactionManager hostTransactionManager,
+            BulkProposalStore proposalStore,
+            BulkExecutionStore executionStore,
+            BulkAuthorizationGuard authorizationGuard,
+            BulkDiagnosticTranslator diagnosticTranslator,
+            PraxisBulkProperties properties
+    ) {
+        this.hostTransactionManager = Objects.requireNonNull(hostTransactionManager, "hostTransactionManager");
+        this.proposalStore = Objects.requireNonNull(proposalStore, "proposalStore");
+        this.executionStore = Objects.requireNonNull(executionStore, "executionStore");
+        this.authorizationGuard = Objects.requireNonNull(authorizationGuard, "authorizationGuard");
+        this.diagnosticTranslator = Objects.requireNonNull(diagnosticTranslator, "diagnosticTranslator");
+        this.properties = Objects.requireNonNull(properties, "properties");
+    }
+
+    @Override
+    public boolean supports(BulkExecutionMode executionMode) {
+        return executionMode == BulkExecutionMode.SYNC;
+    }
+
+    @Override
+    public <ID, F> BulkExecution execute(
+            BulkOperationContext context,
+            BulkResourceBinding<ID, F> binding,
+            StoredBulkProposal proposal,
+            StoredBulkExecution reservedExecution
+    ) {
+        List<StoredBulkProposalItem> items = loadAllExecutableItems(proposal.proposalId());
+        if (items.size() != proposal.targetCount()) {
+            throw BulkExecutionException.unavailable(
+                    "Stored proposal items do not match the expected target count.");
+        }
+        if (context.atomicity() == ActionCollectionAtomicity.ATOMIC) {
+            return executeAtomic(context, binding, reservedExecution, items);
+        }
+        return executePerItem(context, binding, reservedExecution, items);
+    }
+
+    private List<StoredBulkProposalItem> loadAllExecutableItems(java.util.UUID proposalId) {
+        List<StoredBulkProposalItem> collected = new ArrayList<>();
+        Integer cursor = null;
+        while (true) {
+            List<StoredBulkProposalItem> page = proposalStore.findProposalItemsByDecision(
+                    proposalId, BulkProposalItemResult.Decision.EXECUTABLE, cursor, STREAM_BATCH_SIZE);
+            if (page.isEmpty()) {
+                break;
+            }
+            collected.addAll(page);
+            cursor = page.getLast().ordinal();
+            if (page.size() < STREAM_BATCH_SIZE) {
+                break;
+            }
+        }
+        return collected;
+    }
+
+    private <ID, F> BulkExecution executePerItem(
+            BulkOperationContext context,
+            BulkResourceBinding<ID, F> binding,
+            StoredBulkExecution execution,
+            List<StoredBulkProposalItem> items
+    ) {
+        long confirmed = 0;
+        long unchanged = 0;
+        long denied = 0;
+        long invalid = 0;
+        long conflict = 0;
+        long notProcessed = 0;
+        boolean cancelled = false;
+
+        int deadlineSeconds = unitDeadlineSeconds(context);
+        TransactionTemplate txTemplate = new TransactionTemplate(hostTransactionManager);
+        txTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        txTemplate.setTimeout(deadlineSeconds);
+        Instant referenceInstant = Instant.now();
+
+        for (int i = 0; i < items.size(); i++) {
+            if (executionStore.isCancelRequested(execution.executionId())) {
+                cancelled = true;
+                ResourceCommandMessage cancelMsg = new ResourceCommandMessage(
+                        ResourceCommandErrorCategory.UNAVAILABLE,
+                        "BULK_EXECUTION_CANCELLED",
+                        "Bulk execution was cancelled before this target was processed.",
+                        null,
+                        Map.of()
+                );
+                for (int j = i; j < items.size(); j++) {
+                    StoredBulkProposalItem remaining = items.get(j);
+                    executionStore.recordItemResult(
+                            execution.executionId(),
+                            new StoredBulkExecutionItem(
+                                    execution.executionId(),
+                                    remaining.ordinal(),
+                                    remaining.targetWireId(),
+                                    remaining.targetWireIdType(),
+                                    BulkItemStatus.NOT_PROCESSED,
+                                    remaining.facts(),
+                                    List.of(cancelMsg),
+                                    Instant.now()
+                            )
+                    );
+                    notProcessed++;
+                }
+                break;
+            }
+
+            StoredBulkProposalItem item = items.get(i);
+            ItemOutcome outcome = txTemplate.execute(status -> {
+                try {
+                    return applySingleTarget(context, binding, item, referenceInstant);
+                } catch (Throwable failure) {
+                    status.setRollbackOnly();
+                    var translated = diagnosticTranslator.translate(context, failure);
+                    return new ItemOutcome(translated.itemStatus(), List.of(translated.message()));
+                }
+            });
+
+            if (outcome == null) {
+                outcome = new ItemOutcome(
+                        BulkItemStatus.INVALID,
+                        List.of(new ResourceCommandMessage(
+                                ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
+                                "BULK_TARGET_INVALID",
+                                "Target execution produced no outcome.",
+                                null,
+                                Map.of()))
+                );
+            }
+
+            executionStore.recordItemResult(
+                    execution.executionId(),
+                    new StoredBulkExecutionItem(
+                            execution.executionId(),
+                            item.ordinal(),
+                            item.targetWireId(),
+                            item.targetWireIdType(),
+                            outcome.status(),
+                            item.facts(),
+                            outcome.diagnostics(),
+                            Instant.now()
+                    )
+            );
+
+            switch (outcome.status()) {
+                case CONFIRMED -> confirmed++;
+                case UNCHANGED -> unchanged++;
+                case DENIED -> denied++;
+                case INVALID -> invalid++;
+                case CONFLICT -> conflict++;
+                case NOT_PROCESSED -> notProcessed++;
+                case UNKNOWN -> invalid++;
+            }
+        }
+
+        BulkExecutionTotals totals = new BulkExecutionTotals(
+                items.size(), 0, confirmed, unchanged, denied, invalid, conflict, notProcessed, 0);
+        BulkExecutionStatus terminalStatus;
+        List<ResourceCommandMessage> execDiagnostics = List.of();
+        if (cancelled && notProcessed > 0) {
+            terminalStatus = BulkExecutionStatus.CANCELLED;
+        } else if (totals.failures() > 0) {
+            terminalStatus = BulkExecutionStatus.COMPLETED_WITH_ERRORS;
+        } else {
+            terminalStatus = BulkExecutionStatus.COMPLETED;
+        }
+
+        Instant terminalAt = Instant.now();
+        if (terminalAt.isBefore(execution.createdAt())) {
+            terminalAt = execution.createdAt();
+        }
+        executionStore.updateExecution(
+                execution.executionId(),
+                terminalStatus,
+                totals,
+                execDiagnostics,
+                execution.batchJobExecutionId(),
+                null,
+                terminalAt,
+                terminalAt
+        );
+        return new BulkExecution(
+                execution.executionId().toString(),
+                execution.proposalId().toString(),
+                execution.operationRef(),
+                execution.mode(),
+                execution.executionMode(),
+                execution.atomicity(),
+                terminalStatus,
+                execution.createdAt(),
+                terminalAt,
+                terminalAt,
+                totals,
+                execDiagnostics
+        );
+    }
+
+    private <ID, F> BulkExecution executeAtomic(
+            BulkOperationContext context,
+            BulkResourceBinding<ID, F> binding,
+            StoredBulkExecution execution,
+            List<StoredBulkProposalItem> items
+    ) {
+        int timeoutSeconds = Math.max(5, unitDeadlineSeconds(context) * Math.max(1, items.size()));
+        TransactionTemplate txTemplate = new TransactionTemplate(hostTransactionManager);
+        txTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
+        txTemplate.setTimeout(timeoutSeconds);
+        Instant referenceInstant = Instant.now();
+
+        AtomicBatchResult batchResult = txTemplate.execute(status -> {
+            try {
+                for (int i = 0; i < items.size(); i++) {
+                    StoredBulkProposalItem item = items.get(i);
+                    ID domainId = decodeDomainId(binding.identityCodec(), item.wireIdentity());
+                    if (!authorizationGuard.isTargetAllowed(context, domainId)) {
+                        status.setRollbackOnly();
+                        return AtomicBatchResult.rolledBackAt(
+                                items,
+                                i,
+                                BulkItemStatus.DENIED,
+                                List.of(new ResourceCommandMessage(
+                                        ResourceCommandErrorCategory.PERMISSION,
+                                        "BULK_TARGET_UNAVAILABLE",
+                                        "Target is not authorized for atomic bulk execution.",
+                                        null,
+                                        Map.of()))
+                        );
+                    }
+                }
+
+                BulkAtomicCommandHandler<ID> atomicHandler = context.mode() == BulkMode.DOMAIN_COMMAND
+                        ? binding.atomicCommandHandlers().get(context.operationId())
+                        : null;
+                if (atomicHandler != null) {
+                    List<BulkAtomicCommandHandler.TargetInput<ID>> inputs = new ArrayList<>(items.size());
+                    for (StoredBulkProposalItem item : items) {
+                        inputs.add(new BulkAtomicCommandHandler.TargetInput<>(
+                                item.ordinal(),
+                                decodeDomainId(binding.identityCodec(), item.wireIdentity()),
+                                item.observedVersion(),
+                                item.plan()
+                        ));
+                    }
+                    Map<Integer, BulkItemStatus> outcomes = Objects.requireNonNullElse(
+                            atomicHandler.executeAtomic(context, inputs), Map.of());
+                    Map<Integer, ItemOutcome> perOrdinal = new LinkedHashMap<>();
+                    for (StoredBulkProposalItem item : items) {
+                        BulkItemStatus itemStatus = outcomes.getOrDefault(item.ordinal(), BulkItemStatus.CONFIRMED);
+                        if (itemStatus != BulkItemStatus.CONFIRMED && itemStatus != BulkItemStatus.UNCHANGED) {
+                            throw BulkExecutionException.invalid(
+                                    "BULK_ATOMIC_ITEM_FAILED",
+                                    "Atomic bulk handler returned non-success status " + itemStatus);
+                        }
+                        perOrdinal.put(item.ordinal(), new ItemOutcome(itemStatus, List.of()));
+                    }
+                    return AtomicBatchResult.committed(perOrdinal);
+                }
+
+                Map<Integer, ItemOutcome> perOrdinal = new LinkedHashMap<>();
+                for (int i = 0; i < items.size(); i++) {
+                    StoredBulkProposalItem item = items.get(i);
+                    try {
+                        ItemOutcome outcome = applySingleTarget(context, binding, item, referenceInstant);
+                        if (outcome.status() != BulkItemStatus.CONFIRMED
+                                && outcome.status() != BulkItemStatus.UNCHANGED) {
+                            status.setRollbackOnly();
+                            return AtomicBatchResult.rolledBackAt(items, i, outcome.status(), outcome.diagnostics());
+                        }
+                        perOrdinal.put(item.ordinal(), outcome);
+                    } catch (Throwable failure) {
+                        status.setRollbackOnly();
+                        var translated = diagnosticTranslator.translate(context, failure);
+                        return AtomicBatchResult.rolledBackAt(
+                                items, i, translated.itemStatus(), List.of(translated.message()));
+                    }
+                }
+                return AtomicBatchResult.committed(perOrdinal);
+            } catch (Throwable failure) {
+                status.setRollbackOnly();
+                var translated = diagnosticTranslator.translate(context, failure);
+                return AtomicBatchResult.rolledBackAt(
+                        items, 0, translated.itemStatus(), List.of(translated.message()));
+            }
+        });
+
+        if (batchResult == null) {
+            batchResult = AtomicBatchResult.rolledBackAt(
+                    items,
+                    0,
+                    BulkItemStatus.INVALID,
+                    List.of(new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
+                            "BULK_ATOMIC_FAILED",
+                            "Atomic transaction aborted unexpectedly.",
+                            null,
+                            Map.of()))
+            );
+        }
+
+        Instant recordedNow = Instant.now();
+        List<StoredBulkExecutionItem> resultRows = new ArrayList<>(items.size());
+        long confirmed = 0;
+        long unchanged = 0;
+        long denied = 0;
+        long invalid = 0;
+        long conflict = 0;
+        long notProcessed = 0;
+
+        for (StoredBulkProposalItem item : items) {
+            ItemOutcome outcome = batchResult.outcomes().get(item.ordinal());
+            resultRows.add(new StoredBulkExecutionItem(
+                    execution.executionId(),
+                    item.ordinal(),
+                    item.targetWireId(),
+                    item.targetWireIdType(),
+                    outcome.status(),
+                    item.facts(),
+                    outcome.diagnostics(),
+                    recordedNow
+            ));
+            switch (outcome.status()) {
+                case CONFIRMED -> confirmed++;
+                case UNCHANGED -> unchanged++;
+                case DENIED -> denied++;
+                case INVALID -> invalid++;
+                case CONFLICT -> conflict++;
+                case NOT_PROCESSED -> notProcessed++;
+                case UNKNOWN -> invalid++;
+            }
+        }
+
+        BulkExecutionTotals totals = new BulkExecutionTotals(
+                items.size(), 0, confirmed, unchanged, denied, invalid, conflict, notProcessed, 0);
+        BulkExecutionStatus terminalStatus = totals.failures() > 0
+                ? BulkExecutionStatus.COMPLETED_WITH_ERRORS
+                : BulkExecutionStatus.COMPLETED;
+
+        executionStore.appendItemResults(execution.executionId(), resultRows);
+
+        Instant terminalAt = Instant.now();
+        if (terminalAt.isBefore(execution.createdAt())) {
+            terminalAt = execution.createdAt();
+        }
+        executionStore.updateExecution(
+                execution.executionId(),
+                terminalStatus,
+                totals,
+                List.of(),
+                execution.batchJobExecutionId(),
+                null,
+                terminalAt,
+                terminalAt
+        );
+        return new BulkExecution(
+                execution.executionId().toString(),
+                execution.proposalId().toString(),
+                execution.operationRef(),
+                execution.mode(),
+                execution.executionMode(),
+                execution.atomicity(),
+                terminalStatus,
+                execution.createdAt(),
+                terminalAt,
+                terminalAt,
+                totals,
+                List.of()
+        );
+    }
+
+    private <ID, F> ItemOutcome applySingleTarget(
+            BulkOperationContext context,
+            BulkResourceBinding<ID, F> binding,
+            StoredBulkProposalItem item,
+            Instant referenceInstant
+    ) {
+        ID domainId = decodeDomainId(binding.identityCodec(), item.wireIdentity());
+        if (!authorizationGuard.isTargetAllowed(context, domainId)) {
+            return new ItemOutcome(
+                    BulkItemStatus.DENIED,
+                    List.of(new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.PERMISSION,
+                            "BULK_TARGET_UNAVAILABLE",
+                            "Target is not authorized for this operation.",
+                            null,
+                            Map.of()))
+            );
+        }
+
+        if (context.mode() == BulkMode.DOMAIN_COMMAND) {
+            BulkDomainCommandAdapter<ID> command = binding.commandAdapters().get(context.operationId());
+            if (command == null) {
+                throw BulkExecutionException.unavailable(
+                        "No domain command adapter bound for operation: " + context.operationId());
+            }
+            command.execute(domainId, item.observedVersion(), item.plan());
+        } else {
+            binding.domainAdapter().update(
+                    domainId,
+                    item.observedVersion(),
+                    item.plan(),
+                    ResourceMutationContext.bulkConfirmation(context.mode(), referenceInstant)
+            );
+        }
+
+        String afterVersion = binding.domainAdapter().currentVersion(domainId);
+        BulkItemStatus status = Objects.equals(item.observedVersion(), afterVersion)
+                ? BulkItemStatus.UNCHANGED
+                : BulkItemStatus.CONFIRMED;
+        return new ItemOutcome(status, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <WI, ID> ID decodeDomainId(BulkIdentityCodec<WI, ID> codec, Object wireIdentity) {
+        return codec.decode((WI) wireIdentity);
+    }
+
+    private int unitDeadlineSeconds(BulkOperationContext context) {
+        var override = properties.getOperations().get(context.operationId());
+        var duration = (override != null && override.getUnitDeadline() != null)
+                ? override.getUnitDeadline()
+                : properties.getUnitDeadline();
+        return Math.max(1, (int) Math.min(Integer.MAX_VALUE, duration.toSeconds()));
+    }
+
+    private record ItemOutcome(BulkItemStatus status, List<ResourceCommandMessage> diagnostics) {}
+
+    private record AtomicBatchResult(Map<Integer, ItemOutcome> outcomes) {
+        static AtomicBatchResult committed(Map<Integer, ItemOutcome> outcomes) {
+            return new AtomicBatchResult(outcomes);
+        }
+
+        static AtomicBatchResult rolledBackAt(
+                List<StoredBulkProposalItem> items,
+                int failedIndex,
+                BulkItemStatus failureStatus,
+                List<ResourceCommandMessage> failureDiagnostics
+        ) {
+            BulkItemStatus effectiveStatus = (failureStatus == BulkItemStatus.CONFIRMED
+                    || failureStatus == BulkItemStatus.UNCHANGED
+                    || failureStatus == BulkItemStatus.NOT_PROCESSED)
+                    ? BulkItemStatus.INVALID
+                    : failureStatus;
+            List<ResourceCommandMessage> nonEmptyDiagnostics =
+                    (failureDiagnostics == null || failureDiagnostics.isEmpty())
+                            ? List.of(new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.VALIDATION,
+                            "BULK_ATOMIC_FAILED",
+                            "Atomic operation failed and was rolled back.",
+                            null,
+                            Map.of()))
+                            : failureDiagnostics;
+            ResourceCommandMessage rollbackMsg = new ResourceCommandMessage(
+                    ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
+                    "BULK_ATOMIC_ROLLED_BACK",
+                    "Transaction rolled back because another target in the atomic batch failed.",
+                    null,
+                    Map.of()
+            );
+            Map<Integer, ItemOutcome> map = new LinkedHashMap<>();
+            for (int i = 0; i < items.size(); i++) {
+                StoredBulkProposalItem item = items.get(i);
+                if (i == failedIndex) {
+                    map.put(item.ordinal(), new ItemOutcome(effectiveStatus, nonEmptyDiagnostics));
+                } else {
+                    map.put(item.ordinal(), new ItemOutcome(BulkItemStatus.NOT_PROCESSED, List.of(rollbackMsg)));
+                }
+            }
+            return new AtomicBatchResult(map);
+        }
+    }
+}

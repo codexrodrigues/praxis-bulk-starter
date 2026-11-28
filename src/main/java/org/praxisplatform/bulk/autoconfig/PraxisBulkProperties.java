@@ -1,0 +1,173 @@
+package org.praxisplatform.bulk.autoconfig;
+
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+/**
+ * Configuration properties for {@code praxis-bulk-starter}, following {@code praxis-config-starter}
+ * conventions for optional isolated DataSource and explicit Flyway migration opt-in.
+ */
+@ConfigurationProperties(prefix = "praxis.bulk")
+public class PraxisBulkProperties {
+
+    public enum StoreMode {
+        JDBC,
+        MEMORY
+    }
+
+    private boolean enabled = true;
+    private StoreMode store = StoreMode.JDBC;
+    private String schema = "";
+    private int defaultMaxTargets = 200;
+    private int atomicMaxTargets = 50;
+    private int defaultPageSize = 50;
+    private int maxPageSize = 200;
+    private int maxRequestBytes = 131_072;
+    private Duration proposalTtl = Duration.ofMinutes(10);
+    private Duration unitDeadline = Duration.ofSeconds(5);
+    private Duration executionLeaseDuration = Duration.ofMinutes(5);
+    private Duration proposalRetention = Duration.ofHours(24);
+    private Duration executionRetention = Duration.ofDays(30);
+    private int maxConcurrentPerTenant = 10;
+    private int maxConcurrentGlobal = 50;
+    private int maintenanceBatchSize = 500;
+    private String instanceId = "";
+    private Map<String, OperationOverride> operations = new LinkedHashMap<>();
+    private FlywayProperties flyway = new FlywayProperties();
+    private DataSourceProperties datasource = new DataSourceProperties();
+
+    public boolean isEnabled() { return enabled; }
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
+
+    public StoreMode getStore() { return store; }
+    public void setStore(StoreMode store) { this.store = store == null ? StoreMode.JDBC : store; }
+
+    public String getSchema() { return schema; }
+    public void setSchema(String schema) { this.schema = schema == null ? "" : schema.trim(); }
+
+    public int getDefaultMaxTargets() { return defaultMaxTargets; }
+    public void setDefaultMaxTargets(int defaultMaxTargets) { this.defaultMaxTargets = defaultMaxTargets; }
+
+    public int getAtomicMaxTargets() { return atomicMaxTargets; }
+    public void setAtomicMaxTargets(int atomicMaxTargets) { this.atomicMaxTargets = atomicMaxTargets; }
+
+    public int getDefaultPageSize() { return defaultPageSize; }
+    public void setDefaultPageSize(int defaultPageSize) { this.defaultPageSize = defaultPageSize; }
+
+    public int getMaxPageSize() { return maxPageSize; }
+    public void setMaxPageSize(int maxPageSize) { this.maxPageSize = maxPageSize; }
+
+    public int getMaxRequestBytes() { return maxRequestBytes; }
+    public void setMaxRequestBytes(int maxRequestBytes) { this.maxRequestBytes = maxRequestBytes; }
+
+    public Duration getProposalTtl() { return proposalTtl; }
+    public void setProposalTtl(Duration proposalTtl) { this.proposalTtl = proposalTtl; }
+
+    public Duration getUnitDeadline() { return unitDeadline; }
+    public void setUnitDeadline(Duration unitDeadline) { this.unitDeadline = unitDeadline; }
+
+    public Duration getExecutionLeaseDuration() { return executionLeaseDuration; }
+    public void setExecutionLeaseDuration(Duration executionLeaseDuration) { this.executionLeaseDuration = executionLeaseDuration; }
+
+    public Duration getProposalRetention() { return proposalRetention; }
+    public void setProposalRetention(Duration proposalRetention) { this.proposalRetention = proposalRetention; }
+
+    public Duration getExecutionRetention() { return executionRetention; }
+    public void setExecutionRetention(Duration executionRetention) { this.executionRetention = executionRetention; }
+
+    public int getMaxConcurrentPerTenant() { return maxConcurrentPerTenant; }
+    public void setMaxConcurrentPerTenant(int maxConcurrentPerTenant) { this.maxConcurrentPerTenant = maxConcurrentPerTenant; }
+
+    public int getMaxConcurrentGlobal() { return maxConcurrentGlobal; }
+    public void setMaxConcurrentGlobal(int maxConcurrentGlobal) { this.maxConcurrentGlobal = maxConcurrentGlobal; }
+
+    public int getMaintenanceBatchSize() { return maintenanceBatchSize; }
+    public void setMaintenanceBatchSize(int maintenanceBatchSize) { this.maintenanceBatchSize = maintenanceBatchSize; }
+
+    public String getInstanceId() { return instanceId; }
+    public void setInstanceId(String instanceId) { this.instanceId = instanceId == null ? "" : instanceId.trim(); }
+
+    public Map<String, OperationOverride> getOperations() { return operations; }
+    public void setOperations(Map<String, OperationOverride> operations) {
+        this.operations = operations == null ? new LinkedHashMap<>() : operations;
+    }
+
+    public FlywayProperties getFlyway() { return flyway; }
+    public void setFlyway(FlywayProperties flyway) { this.flyway = flyway == null ? new FlywayProperties() : flyway; }
+
+    public DataSourceProperties getDatasource() { return datasource; }
+    public void setDatasource(DataSourceProperties datasource) {
+        this.datasource = datasource == null ? new DataSourceProperties() : datasource;
+    }
+
+    public static class OperationOverride {
+        private Boolean enabled;
+        private Integer maxTargets;
+        private Integer maxRequestBytes;
+        private Duration proposalTtl;
+        private Duration unitDeadline;
+
+        public Boolean getEnabled() { return enabled; }
+        public void setEnabled(Boolean enabled) { this.enabled = enabled; }
+        public Integer getMaxTargets() { return maxTargets; }
+        public void setMaxTargets(Integer maxTargets) { this.maxTargets = maxTargets; }
+        public Integer getMaxRequestBytes() { return maxRequestBytes; }
+        public void setMaxRequestBytes(Integer maxRequestBytes) { this.maxRequestBytes = maxRequestBytes; }
+        public Duration getProposalTtl() { return proposalTtl; }
+        public void setProposalTtl(Duration proposalTtl) { this.proposalTtl = proposalTtl; }
+        public Duration getUnitDeadline() { return unitDeadline; }
+        public void setUnitDeadline(Duration unitDeadline) { this.unitDeadline = unitDeadline; }
+    }
+
+    public static class FlywayProperties {
+        private boolean enabled = false;
+        private boolean cleanDisabled = true;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public boolean isCleanDisabled() { return cleanDisabled; }
+        public void setCleanDisabled(boolean cleanDisabled) { this.cleanDisabled = cleanDisabled; }
+    }
+
+    public static class DataSourceProperties {
+        private String url = "";
+        private String username = "";
+        private String password;
+        private String driverClassName = "";
+        private String schema = "";
+        private String poolName = "praxis-bulk";
+        private int maximumPoolSize = 5;
+        private int minimumIdle = 0;
+        private long connectionTimeoutMs = 10_000L;
+        private long validationTimeoutMs = 5_000L;
+        private boolean requirePostgresql = false;
+        private boolean failIfMatchesPrimary = true;
+
+        public String getUrl() { return url; }
+        public void setUrl(String url) { this.url = url == null ? "" : url.trim(); }
+        public String getUsername() { return username; }
+        public void setUsername(String username) { this.username = username == null ? "" : username.trim(); }
+        public String getPassword() { return password; }
+        public void setPassword(String password) { this.password = password; }
+        public String getDriverClassName() { return driverClassName; }
+        public void setDriverClassName(String driverClassName) { this.driverClassName = driverClassName == null ? "" : driverClassName.trim(); }
+        public String getSchema() { return schema; }
+        public void setSchema(String schema) { this.schema = schema == null ? "" : schema.trim(); }
+        public String getPoolName() { return poolName; }
+        public void setPoolName(String poolName) { this.poolName = poolName == null ? "" : poolName.trim(); }
+        public int getMaximumPoolSize() { return maximumPoolSize; }
+        public void setMaximumPoolSize(int maximumPoolSize) { this.maximumPoolSize = maximumPoolSize; }
+        public int getMinimumIdle() { return minimumIdle; }
+        public void setMinimumIdle(int minimumIdle) { this.minimumIdle = minimumIdle; }
+        public long getConnectionTimeoutMs() { return connectionTimeoutMs; }
+        public void setConnectionTimeoutMs(long connectionTimeoutMs) { this.connectionTimeoutMs = connectionTimeoutMs; }
+        public long getValidationTimeoutMs() { return validationTimeoutMs; }
+        public void setValidationTimeoutMs(long validationTimeoutMs) { this.validationTimeoutMs = validationTimeoutMs; }
+        public boolean isRequirePostgresql() { return requirePostgresql; }
+        public void setRequirePostgresql(boolean requirePostgresql) { this.requirePostgresql = requirePostgresql; }
+        public boolean isFailIfMatchesPrimary() { return failIfMatchesPrimary; }
+        public void setFailIfMatchesPrimary(boolean failIfMatchesPrimary) { this.failIfMatchesPrimary = failIfMatchesPrimary; }
+    }
+}

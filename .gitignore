@@ -1,0 +1,11 @@
+target/
+.flattened-pom.xml
+artifacts/
+.idea/
+.vscode/
+*.iml
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

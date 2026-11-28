@@ -1,0 +1,493 @@
+package org.praxisplatform.bulk.autoconfig;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
+import org.flywaydb.core.Flyway;
+import org.praxisplatform.bulk.api.BulkOperationEngine;
+import org.praxisplatform.bulk.engine.BulkMaintenanceService;
+import org.praxisplatform.bulk.engine.BulkMetricsRecorder;
+import org.praxisplatform.bulk.engine.DefaultBulkCapabilityContractProvider;
+import org.praxisplatform.bulk.engine.DefaultBulkDiagnosticTranslator;
+import org.praxisplatform.bulk.engine.DefaultBulkIntentRedactor;
+import org.praxisplatform.bulk.engine.DefaultBulkOperationEngine;
+import org.praxisplatform.bulk.engine.SpringSyncBulkExecutor;
+import org.praxisplatform.bulk.spi.BulkAuthorizationGuard;
+import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
+import org.praxisplatform.bulk.spi.BulkExecutionStore;
+import org.praxisplatform.bulk.spi.BulkExecutor;
+import org.praxisplatform.bulk.spi.BulkIntentRedactor;
+import org.praxisplatform.bulk.spi.BulkProposalStore;
+import org.praxisplatform.bulk.spi.BulkResourceBinding;
+import org.praxisplatform.bulk.spi.BulkResourceBindingResolver;
+import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
+import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
+import org.praxisplatform.bulk.store.jdbc.JdbcBulkStore;
+import org.praxisplatform.bulk.store.memory.InMemoryBulkStore;
+import org.praxisplatform.bulk.web.BulkExceptionHandler;
+import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
+import org.praxisplatform.uischema.bulk.BulkCapabilityContractProvider;
+import org.praxisplatform.uischema.bulk.BulkExecutionMode;
+import org.praxisplatform.uischema.bulk.BulkExecutionStatus;
+import org.praxisplatform.uischema.bulk.BulkMode;
+import org.praxisplatform.uischema.bulk.BulkProposalStatus;
+import org.praxisplatform.uischema.bulk.BulkResourceOperationBindings;
+import org.praxisplatform.uischema.capability.CanonicalCapabilityResolver;
+import org.praxisplatform.uischema.openapi.CanonicalOperationResolver;
+import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
+import org.praxisplatform.uischema.schema.SchemaReferenceResolver;
+import org.springframework.beans.factory.ListableBeanFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.DependsOn;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.util.ClassUtils;
+import org.springframework.util.StringUtils;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+
+/**
+ * Spring Boot auto-configuration for {@code praxis-bulk-starter}.
+ */
+@AutoConfiguration(
+        after = {DataSourceAutoConfiguration.class, BulkDataSourceIsolationAutoConfiguration.class},
+        afterName = "org.praxisplatform.uischema.configuration.OpenApiUiSchemaAutoConfiguration"
+)
+@EnableConfigurationProperties(PraxisBulkProperties.class)
+@ConditionalOnProperty(prefix = "praxis.bulk", name = "enabled", havingValue = "true", matchIfMissing = true)
+public class PraxisBulkAutoConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean
+    public BulkTenantScopeResolver bulkTenantScopeResolver() {
+        boolean securityPresent = ClassUtils.isPresent(
+                "org.springframework.security.core.context.SecurityContextHolder",
+                PraxisBulkAutoConfiguration.class.getClassLoader()
+        );
+        boolean webPresent = ClassUtils.isPresent(
+                "org.springframework.web.context.request.RequestContextHolder",
+                PraxisBulkAutoConfiguration.class.getClassLoader()
+        );
+        return new DefaultBulkTenantScopeResolver(securityPresent, webPresent);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public BulkAuthorizationGuard bulkAuthorizationGuard() {
+        return new BulkAuthorizationGuard() {};
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public BulkIntentRedactor bulkIntentRedactor(ObjectMapper mapper) {
+        return new DefaultBulkIntentRedactor(mapper);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public BulkDiagnosticTranslator bulkDiagnosticTranslator() {
+        return new DefaultBulkDiagnosticTranslator();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public BulkResourceBindingResolver bulkResourceBindingResolver(
+            ObjectProvider<List<BulkResourceBinding<?, ?>>> explicitBindingsProvider
+    ) {
+        Map<String, BulkResourceBinding<?, ?>> map = new LinkedHashMap<>();
+        List<BulkResourceBinding<?, ?>> explicit = explicitBindingsProvider.getIfAvailable();
+        if (explicit != null) {
+            for (BulkResourceBinding<?, ?> binding : explicit) {
+                map.putIfAbsent(binding.resourceKey(), binding);
+            }
+        }
+        return key -> java.util.Optional.ofNullable(map.get(key));
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(prefix = "praxis.bulk", name = "store", havingValue = "memory")
+    static class MemoryStoreConfiguration {
+        @Bean
+        @ConditionalOnMissingBean({BulkProposalStore.class, BulkExecutionStore.class})
+        public InMemoryBulkStore inMemoryBulkStore() {
+            return new InMemoryBulkStore();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnBean(DataSource.class)
+    @ConditionalOnProperty(prefix = "praxis.bulk", name = "store", havingValue = "jdbc", matchIfMissing = true)
+    static class JdbcStoreConfiguration {
+
+        @Bean
+        @ConditionalOnClass(Flyway.class)
+        @ConditionalOnProperty(prefix = "praxis.bulk.flyway", name = "enabled", havingValue = "true")
+        public BulkFlywayMigrationResult bulkFlywayInitializer(
+                ListableBeanFactory beanFactory,
+                PraxisBulkProperties properties
+        ) {
+            DataSource bulkDs = resolveBulkDataSource(beanFactory);
+            BulkSqlDialect dialect = BulkSqlDialect.detect(bulkDs, resolveEffectiveSchema(properties));
+            String vendorDir = switch (dialect.vendor()) {
+                case H2 -> "h2";
+                case POSTGRESQL, GENERIC -> "postgresql";
+            };
+            var config = Flyway.configure()
+                    .dataSource(bulkDs)
+                    .locations("classpath:db/bulk/migration/" + vendorDir)
+                    .table("praxis_bulk_flyway_history")
+                    .baselineOnMigrate(true)
+                    .cleanDisabled(properties.getFlyway().isCleanDisabled());
+            if (dialect.schema() != null) {
+                config.schemas(dialect.schema()).defaultSchema(dialect.schema()).createSchemas(true);
+            }
+            var result = config.load().migrate();
+            return new BulkFlywayMigrationResult(result.migrationsExecuted);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean
+        public BulkSqlDialect bulkSqlDialect(
+                ListableBeanFactory beanFactory,
+                PraxisBulkProperties properties
+        ) {
+            DataSource bulkDs = resolveBulkDataSource(beanFactory);
+            return BulkSqlDialect.detect(bulkDs, resolveEffectiveSchema(properties));
+        }
+
+        @Bean
+        @ConditionalOnMissingBean({BulkProposalStore.class, BulkExecutionStore.class})
+        public JdbcBulkStore jdbcBulkStore(
+                ListableBeanFactory beanFactory,
+                BulkSqlDialect dialect,
+                ObjectMapper mapper,
+                ObjectProvider<BulkFlywayMigrationResult> ignoredMigrationOrder
+        ) {
+            // Ensure optional Flyway initializer runs before store bean consumers touch tables.
+            ignoredMigrationOrder.getIfAvailable();
+            DataSource bulkDs = resolveBulkDataSource(beanFactory);
+            NamedParameterJdbcTemplate bulkJdbc = beanFactory.containsBean("bulkNamedParameterJdbcTemplate")
+                    ? beanFactory.getBean("bulkNamedParameterJdbcTemplate", NamedParameterJdbcTemplate.class)
+                    : new NamedParameterJdbcTemplate(bulkDs);
+            PlatformTransactionManager bulkTx = resolveBulkTransactionManager(beanFactory, bulkDs);
+            return new JdbcBulkStore(bulkJdbc, bulkTx, dialect, mapper);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(MeterRegistry.class)
+    static class OptionalMicrometerConfiguration {
+        @Bean
+        @ConditionalOnMissingBean
+        @ConditionalOnBean(MeterRegistry.class)
+        public BulkMetricsRecorder micrometerBulkMetricsRecorder(MeterRegistry registry) {
+            return new MicrometerBulkMetricsRecorder(registry);
+        }
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(name = "springSyncBulkExecutor")
+    public SpringSyncBulkExecutor springSyncBulkExecutor(
+            ListableBeanFactory beanFactory,
+            BulkProposalStore proposalStore,
+            BulkExecutionStore executionStore,
+            BulkAuthorizationGuard authorizationGuard,
+            BulkDiagnosticTranslator diagnosticTranslator,
+            PraxisBulkProperties properties
+    ) {
+        PlatformTransactionManager hostTx = resolveHostTransactionManager(beanFactory);
+        return new SpringSyncBulkExecutor(
+                hostTx, proposalStore, executionStore, authorizationGuard, diagnosticTranslator, properties);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(BulkOperationEngine.class)
+    public BulkOperationEngine bulkOperationEngine(
+            BulkProposalStore proposalStore,
+            BulkExecutionStore executionStore,
+            BulkResourceBindingResolver bindingResolver,
+            BulkTenantScopeResolver tenantScopeResolver,
+            BulkAuthorizationGuard authorizationGuard,
+            BulkIntentRedactor intentRedactor,
+            BulkDiagnosticTranslator diagnosticTranslator,
+            ObjectProvider<List<BulkExecutor>> executorsProvider,
+            ListableBeanFactory beanFactory,
+            PraxisBulkProperties properties,
+            ObjectMapper mapper,
+            ApplicationEventPublisher eventPublisher,
+            ObjectProvider<BulkMetricsRecorder> metricsProvider
+    ) {
+        List<BulkExecutor> executors = executorsProvider.getIfAvailable(List::of);
+        PlatformTransactionManager hostTx = resolveHostTransactionManager(beanFactory);
+        return new DefaultBulkOperationEngine(
+                proposalStore,
+                executionStore,
+                bindingResolver,
+                tenantScopeResolver,
+                authorizationGuard,
+                intentRedactor,
+                diagnosticTranslator,
+                executors,
+                hostTx,
+                properties,
+                mapper,
+                eventPublisher,
+                metricsProvider.getIfAvailable(() -> BulkMetricsRecorder.NOOP)
+        );
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public BulkMaintenanceService bulkMaintenanceService(
+            BulkProposalStore proposalStore,
+            BulkExecutionStore executionStore,
+            PraxisBulkProperties properties
+    ) {
+        return new BulkMaintenanceService(proposalStore, executionStore, properties);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(BulkCapabilityContractProvider.class)
+    @ConditionalOnBean({
+            BulkResourceOperationBindings.class,
+            CanonicalOperationResolver.class,
+            OpenApiDocumentService.class,
+            SchemaReferenceResolver.class,
+            CanonicalCapabilityResolver.class
+    })
+    public BulkCapabilityContractProvider bulkCapabilityContractProvider(
+            BulkResourceOperationBindings bindings,
+            CanonicalOperationResolver operationResolver,
+            OpenApiDocumentService openApiDocuments,
+            SchemaReferenceResolver schemaReferences,
+            CanonicalCapabilityResolver capabilities,
+            ObjectMapper mapper,
+            BulkResourceBindingResolver bindingResolver,
+            BulkAuthorizationGuard authorizationGuard,
+            PraxisBulkProperties properties
+    ) {
+        return new DefaultBulkCapabilityContractProvider(
+                bindings,
+                operationResolver,
+                openApiDocuments,
+                schemaReferences,
+                capabilities,
+                mapper,
+                bindingResolver,
+                authorizationGuard,
+                properties
+        );
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+    public BulkExceptionHandler bulkExceptionHandler() {
+        return new BulkExceptionHandler();
+    }
+
+    private static DataSource resolveBulkDataSource(ListableBeanFactory beanFactory) {
+        if (beanFactory.containsBean("bulkDataSource")) {
+            return beanFactory.getBean("bulkDataSource", DataSource.class);
+        }
+        return beanFactory.getBean(DataSource.class);
+    }
+
+    private static PlatformTransactionManager resolveBulkTransactionManager(
+            ListableBeanFactory beanFactory,
+            DataSource bulkDs
+    ) {
+        if (beanFactory.containsBean("bulkTransactionManager")) {
+            return beanFactory.getBean("bulkTransactionManager", PlatformTransactionManager.class);
+        }
+        return new DataSourceTransactionManager(bulkDs);
+    }
+
+    private static PlatformTransactionManager resolveHostTransactionManager(ListableBeanFactory beanFactory) {
+        String[] names = beanFactory.getBeanNamesForType(PlatformTransactionManager.class, true, false);
+        String candidate = null;
+        for (String name : names) {
+            if ("bulkTransactionManager".equals(name)) {
+                continue;
+            }
+            if ("transactionManager".equals(name)) {
+                return beanFactory.getBean(name, PlatformTransactionManager.class);
+            }
+            if (candidate == null) {
+                candidate = name;
+            }
+        }
+        if (candidate != null) {
+            return beanFactory.getBean(candidate, PlatformTransactionManager.class);
+        }
+        if (beanFactory.getBeanNamesForType(DataSource.class, true, false).length > 0) {
+            for (String dsName : beanFactory.getBeanNamesForType(DataSource.class, true, false)) {
+                if (!"bulkDataSource".equals(dsName)) {
+                    return new DataSourceTransactionManager(beanFactory.getBean(dsName, DataSource.class));
+                }
+            }
+        }
+        return new NoOpTransactionManager();
+    }
+
+    private static String resolveEffectiveSchema(PraxisBulkProperties properties) {
+        if (StringUtils.hasText(properties.getSchema())) {
+            return properties.getSchema();
+        }
+        return StringUtils.hasText(properties.getDatasource().getSchema())
+                ? properties.getDatasource().getSchema()
+                : "";
+    }
+
+    public record BulkFlywayMigrationResult(int migrationsExecuted) {}
+
+    private static final class DefaultBulkTenantScopeResolver implements BulkTenantScopeResolver {
+
+        private final boolean securityPresent;
+        private final boolean webPresent;
+
+        private DefaultBulkTenantScopeResolver(boolean securityPresent, boolean webPresent) {
+            this.securityPresent = securityPresent;
+            this.webPresent = webPresent;
+        }
+
+        @Override
+        public String currentTenantScope() {
+            if (webPresent) {
+                var attrs = RequestContextHolder.getRequestAttributes();
+                if (attrs instanceof ServletRequestAttributes servletAttrs) {
+                    String realm = servletAttrs.getRequest().getHeader("X-Tenant-Realm");
+                    if (StringUtils.hasText(realm)) {
+                        return realm.trim();
+                    }
+                    String tenant = servletAttrs.getRequest().getHeader("X-Tenant-ID");
+                    if (StringUtils.hasText(tenant)) {
+                        return tenant.trim();
+                    }
+                }
+            }
+            return "default";
+        }
+
+        @Override
+        public String currentActor() {
+            if (securityPresent) {
+                return SecurityActorLookup.currentActor();
+            }
+            return "anonymous";
+        }
+
+        @Override
+        public String currentCorrelationId() {
+            if (webPresent) {
+                var attrs = RequestContextHolder.getRequestAttributes();
+                if (attrs instanceof ServletRequestAttributes servletAttrs) {
+                    String correlation = servletAttrs.getRequest().getHeader("X-Correlation-ID");
+                    if (StringUtils.hasText(correlation)) {
+                        return correlation.trim();
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final class SecurityActorLookup {
+        private static String currentActor() {
+            Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+            if (auth != null && auth.isAuthenticated() && StringUtils.hasText(auth.getName())) {
+                return auth.getName().trim();
+            }
+            return "anonymous";
+        }
+    }
+
+    private static final class MicrometerBulkMetricsRecorder implements BulkMetricsRecorder {
+
+        private final MeterRegistry registry;
+
+        private MicrometerBulkMetricsRecorder(MeterRegistry registry) {
+            this.registry = registry;
+        }
+
+        @Override
+        public void recordEvaluation(
+                String resourceKey,
+                BulkMode mode,
+                BulkProposalStatus status,
+                int targetCount,
+                long durationNanos
+        ) {
+            registry.counter(
+                    "praxis.bulk.evaluations",
+                    "resource", resourceKey,
+                    "mode", mode.name(),
+                    "status", status.name()
+            ).increment();
+            registry.summary("praxis.bulk.items", "stage", "evaluation", "resource", resourceKey)
+                    .record(targetCount);
+            Timer.builder("praxis.bulk.duration")
+                    .tag("stage", "evaluation")
+                    .tag("resource", resourceKey)
+                    .register(registry)
+                    .record(durationNanos, TimeUnit.NANOSECONDS);
+        }
+
+        @Override
+        public void recordExecution(
+                String resourceKey,
+                BulkMode mode,
+                BulkExecutionMode executionMode,
+                ActionCollectionAtomicity atomicity,
+                BulkExecutionStatus status,
+                long targetCount,
+                long durationNanos
+        ) {
+            registry.counter(
+                    "praxis.bulk.executions",
+                    "resource", resourceKey,
+                    "mode", mode.name(),
+                    "executionMode", executionMode.name(),
+                    "atomicity", atomicity.name(),
+                    "status", status.name()
+            ).increment();
+            registry.summary("praxis.bulk.items", "stage", "execution", "resource", resourceKey)
+                    .record(targetCount);
+            Timer.builder("praxis.bulk.duration")
+                    .tag("stage", "execution")
+                    .tag("resource", resourceKey)
+                    .register(registry)
+                    .record(durationNanos, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    private static final class NoOpTransactionManager extends AbstractPlatformTransactionManager {
+        @Override protected Object doGetTransaction() throws TransactionException { return new Object(); }
+        @Override protected void doBegin(Object transaction, TransactionDefinition definition) throws TransactionException {}
+        @Override protected void doCommit(DefaultTransactionStatus status) throws TransactionException {}
+        @Override protected void doRollback(DefaultTransactionStatus status) throws TransactionException {}
+    }
+}

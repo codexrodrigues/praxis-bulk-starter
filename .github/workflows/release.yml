@@ -1,0 +1,299 @@
+name: CI and Release Java Starter (praxis-bulk-starter)
+'on':
+  push:
+    tags:
+      - v*
+  workflow_dispatch:
+    inputs:
+      create_tag:
+        description: Create and push git tag from main. Must remain enabled for publication.
+        required: false
+        default: true
+        type: boolean
+      version:
+        description: Explicit version (e.g. 0.1.0 or 0.1.0-rc.1). Optional when bump is provided.
+        required: false
+        type: string
+      bump:
+        description: Semver bump to compute the next version when version is empty.
+        required: false
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - prerelease
+      preid:
+        description: Pre-release identifier when bump=prerelease (alpha, beta, rc).
+        required: false
+        default: rc
+        type: string
+concurrency:
+  group: java-release-${{ github.event_name }}
+  cancel-in-progress: false
+jobs:
+  create_tag:
+    name: Create release tag
+    if: github.event_name == 'workflow_dispatch' && inputs.create_tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      resolved_version: ${{ steps.compute_version.outputs.resolved_version }}
+      resolved_tag: ${{ steps.compute_version.outputs.resolved_tag }}
+    steps:
+      - name: Require intentional release preparation
+        env:
+          CREATE_TAG: ${{ inputs.create_tag }}
+          RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$CREATE_TAG" == true && -n "$RELEASE_PAT" ]] || { echo '::error::Use main, create_tag=true and a configured RELEASE_PAT to trigger the tag publication.'; exit 1; }
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PAT }}
+          ref: ${{ github.sha }}
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Require main
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]] || exit 1
+      - name: Compute next version
+        id: compute_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force >/dev/null 2>&1 || true
+
+          normalize_version() {
+            local v="$1"
+            v="${v#v}"
+            echo "$v"
+          }
+
+          validate_version() {
+            local v="$1"
+            if [[ ! "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid version '$v'. Expected semver, e.g. 0.1.0 or 0.1.0-rc.1"
+              exit 1
+            fi
+          }
+
+          latest_stable() {
+            git tag -l 'v[0-9]*.[0-9]*.[0-9]*' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sed 's/^v//' \
+              | sort -V \
+              | tail -n1 || true
+          }
+
+          latest_any_semver() {
+            git tag -l 'v*' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' \
+              | sed 's/^v//' \
+              | sort -V \
+              | tail -n1 || true
+          }
+
+          bump_stable() {
+            local base="$1"
+            local bump="$2"
+            local major minor patch
+            IFS='.' read -r major minor patch <<< "$base"
+            case "$bump" in
+              major) echo "$((major + 1)).0.0" ;;
+              minor) echo "$major.$((minor + 1)).0" ;;
+              patch) echo "$major.$minor.$((patch + 1))" ;;
+              *)
+                echo "::error::Invalid bump '$bump'. Use: major | minor | patch | prerelease"
+                exit 1
+                ;;
+            esac
+          }
+
+          next_prerelease() {
+            local preid="$1"
+            local stable="$2"
+            local last_pre base n major minor patch
+            if [[ ! "$preid" =~ ^[0-9A-Za-z-]+$ ]]; then
+              echo "::error::Invalid preid '$preid'. Use only [0-9A-Za-z-]"
+              exit 1
+            fi
+            IFS='.' read -r major minor patch <<< "$stable"
+            base="${major}.${minor}.${patch}"
+            last_pre="$(
+              git tag -l "v${base}-${preid}.*" \
+                | grep -E "^v${base//./\\.}-${preid}\.[0-9]+$" \
+                | sed 's/^v//' \
+                | sort -V \
+                | tail -n1 || true
+            )"
+            if [[ -n "${last_pre:-}" ]]; then
+              n="${last_pre##*.}"
+              echo "${base}-${preid}.$((n + 1))"
+              return
+            fi
+            echo "${base}-${preid}.1"
+          }
+
+          VERSION_INPUT="${RELEASE_INPUT_VERSION}"
+          BUMP_INPUT="${RELEASE_INPUT_BUMP}"
+          PREID_INPUT="${RELEASE_INPUT_PREID}"
+          VERSION=""
+          if [[ -n "${VERSION_INPUT:-}" ]]; then
+            VERSION="$(normalize_version "$VERSION_INPUT")"
+          else
+            if [[ "$BUMP_INPUT" == "prerelease" ]]; then
+              BASE="$(latest_any_semver)"
+              if [[ -n "${BASE:-}" ]]; then BASE="${BASE%%-*}"; fi
+              if [[ -z "${BASE:-}" ]]; then BASE="0.1.0"; fi
+              VERSION="$(next_prerelease "${PREID_INPUT:-rc}" "$BASE")"
+            else
+              BASE="$(latest_stable)"
+              if [[ -z "${BASE:-}" ]]; then BASE="0.0.0"; fi
+              VERSION="$(bump_stable "$BASE" "$BUMP_INPUT")"
+            fi
+          fi
+          validate_version "$VERSION"
+          TAG="v$VERSION"
+          echo "resolved_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "resolved_tag=$TAG" >> "$GITHUB_OUTPUT"
+        env:
+          RELEASE_INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_INPUT_BUMP: ${{ inputs.bump }}
+          RELEASE_INPUT_PREID: ${{ inputs.preid }}
+      - name: Commit release version and push tag atomically
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.compute_version.outputs.resolved_version }}"
+          TAG="${{ steps.compute_version.outputs.resolved_tag }}"
+          git fetch origin main --tags
+          [[ "$(git rev-parse origin/main)" == "$GITHUB_SHA" ]] || { echo '::error::main advanced; prepare the new revision deliberately.'; exit 1; }
+          if git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then echo '::error::Release tag already exists.'; exit 1; fi
+          mvn -q versions:set -DnewVersion="$VERSION" -DgenerateBackupPoms=false
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add pom.xml
+          if ! git diff --cached --quiet; then git commit -m "chore(release): $TAG"; fi
+          git tag -a "$TAG" -m "Release $TAG"
+          git push --atomic origin HEAD:main "refs/tags/$TAG"
+
+  release:
+    name: Publish to Maven Central
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Record bounded release start
+        run: echo "PRAXIS_RELEASE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Require a tag from main
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo '::error::Publication requires a version tag.'; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main || { echo '::error::Tagged revision is not on main.'; exit 1; }
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Import GPG private key (sanitize + import)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.gnupg
+          chmod 700 ~/.gnupg
+          echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
+          echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
+          gpgconf --kill gpg-agent || true
+          printf '%s' "$GPG_PRIVATE_KEY" > /tmp/gpg.key.raw
+          perl -i -pe 's/^\x{FEFF}//;' /tmp/gpg.key.raw
+          tr -d '\r' < /tmp/gpg.key.raw > /tmp/gpg.key.nocrlf
+          if grep -q "BEGIN PGP PRIVATE KEY BLOCK" /tmp/gpg.key.nocrlf; then
+            awk '/BEGIN PGP PRIVATE KEY BLOCK/{found=1; print "-----BEGIN PGP PRIVATE KEY BLOCK-----"; print ""; next} found && /END PGP PRIVATE KEY BLOCK/{print "-----END PGP PRIVATE KEY BLOCK-----"; exit} found{print}' /tmp/gpg.key.nocrlf > /tmp/gpg.key
+          else
+            tr -d ' \t\n\r' < /tmp/gpg.key.nocrlf > /tmp/gpg.key.b64
+            base64 -d /tmp/gpg.key.b64 > /tmp/gpg.key
+          fi
+          gpg --batch --import /tmp/gpg.key
+          gpg --batch --list-secret-keys --keyid-format LONG
+      - name: Resolve GPG key id (fallback if secret missing)
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_KEY_ID:-}" ]; then
+            KEY=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^sec/ {print $5; exit}')
+            if [ -z "$KEY" ]; then
+              echo "No GPG secret key found after import" >&2
+              exit 1
+            fi
+            echo "GPG_KEY_ID=$KEY" >> "$GITHUB_ENV"
+          fi
+      - name: Resolve and verify release version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          V="${TAG#v}"
+          if [[ ! "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version '$V'"
+            exit 1
+          fi
+          POM_VERSION="$(mvn -q help:evaluate -Dexpression=project.version -DforceStdout)"
+          if [[ "$POM_VERSION" != "$V" ]]; then
+            echo "::error::pom.xml version '$POM_VERSION' does not match tag version '$V'."
+            exit 1
+          fi
+          echo "resolved=${V}" >> "$GITHUB_OUTPUT"
+      - name: Offline release packaging contract tests
+        run: python3 -m unittest discover -s tools/release -p 'test_*.py' -v
+      - name: Build, test and sign tagged release
+        run: mvn -B -P release,ci-smoke-unit -Dgpg.skip=false -Dgpg.keyname="${GPG_KEY_ID}" clean verify
+      - name: Construct versioned bundle and validate its signed contents
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.resolved }}
+        run: |
+          python3 tools/release/central_bundle.py build --bundle target/central-publication/central-bundle.zip --receipt target/central-publication/builder.json --group io.github.codexrodrigues --artifact praxis-bulk-starter --version "$RELEASE_VERSION" --signer "$GPG_KEY_ID"
+          python3 tools/release/central_bundle.py validate --bundle target/central-publication/central-bundle.zip --receipt target/central-publication/validation.json --group io.github.codexrodrigues --artifact praxis-bulk-starter --version "$RELEASE_VERSION" --signer "$GPG_KEY_ID"
+      - name: Preserve validated bundle before upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-validated-bundle-${{ github.run_id }}
+          path: target/central-publication/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload validated bundle once and verify Central acceptance
+        env:
+          CENTRAL_TOKEN_USER: ${{ secrets.CENTRAL_TOKEN_USER }}
+          CENTRAL_TOKEN_PASS: ${{ secrets.CENTRAL_TOKEN_PASS }}
+        run: python3 tools/release/publish_central.py --bundle target/central-publication/central-bundle.zip --validation target/central-publication/validation.json --record target/central-publication/deployment.json --budget-minutes 30 --wait-for accepted
+      - name: Preserve publication custody on success or failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-publication-custody-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/central-publication/
+          if-no-files-found: ignore
+          retention-days: 14
