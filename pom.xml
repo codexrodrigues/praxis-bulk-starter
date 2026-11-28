@@ -44,7 +44,7 @@
         <java.version>21</java.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <spring-boot.repackage.skip>true</spring-boot.repackage.skip>
-        <praxis-metadata-starter.version>8.0.0-rc.204</praxis-metadata-starter.version>
+        <praxis-metadata-starter.version>8.0.0-rc.205</praxis-metadata-starter.version>
     </properties>
 
     <dependencies>
