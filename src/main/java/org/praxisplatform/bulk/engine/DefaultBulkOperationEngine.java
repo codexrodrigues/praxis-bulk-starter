@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,8 +67,11 @@ import org.praxisplatform.uischema.command.ResourceCommandMessage;
 import org.praxisplatform.uischema.dto.CursorPage;
 import org.praxisplatform.uischema.service.base.ResourceMutationContext;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.QueryTimeoutException;
+import org.springframework.http.HttpStatus;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -385,9 +389,18 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                         "BULK_SELECTION_MODE_UNSUPPORTED",
                         "QUERY selection is only supported for UNIFORM_UPDATE with PER_ITEM atomicity.");
             }
-            F filter = selection.filter() instanceof JsonNode node
-                    ? domain.readFilter(node)
-                    : selection.filter();
+            F filter;
+            if (selection.filter() instanceof JsonNode node) {
+                try {
+                    filter = domain.readFilter(node);
+                } catch (BulkExecutionException ex) {
+                    throw ex;
+                } catch (RuntimeException ex) {
+                    throw BulkExecutionException.invalid("BULK_FILTER_INVALID", "Bulk query filter is invalid.");
+                }
+            } else {
+                filter = selection.filter();
+            }
             List<ID> excludedIds = new ArrayList<>();
             if (selection.excludedIds() != null) {
                 for (Object rawExcluded : selection.excludedIds()) {
@@ -401,19 +414,22 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     }
                 }
             }
-            List<ID> selected = domain.selectBulkIdentities(filter, null, excludedIds, maxTargets + 1);
+            List<ID> selected = selectIdentitiesSafely(domain, filter, null, excludedIds, maxTargets + 1);
             if (selected.size() > maxTargets) {
                 throw BulkExecutionException.invalid(
                         "BULK_TARGET_LIMIT_EXCEEDED",
                         "Query matched more than " + maxTargets + " targets.");
             }
+            Set<ID> seenQueryIds = new LinkedHashSet<>();
             for (ID domainId : selected) {
-                Object wire = codec.encode(domainId);
-                try {
-                    String version = domain.currentVersion(domainId);
-                    normalizedTargets.add(new NormalizedTarget<>(domainId, wire, version, null));
-                } catch (Throwable versionError) {
-                    normalizedTargets.add(new NormalizedTarget<>(domainId, wire, null, versionError));
+                if (domainId != null && seenQueryIds.add(domainId)) {
+                    Object wire = codec.encode(domainId);
+                    if (WireIdType.serializeWire(wire).length() > 255) {
+                        throw BulkExecutionException.invalid(
+                                "BULK_TARGET_INVALID",
+                                "Target identity exceeds maximum wire length of 255 characters.");
+                    }
+                    normalizedTargets.add(new NormalizedTarget<>(domainId, wire, null, true, null));
                 }
             }
         } else {
@@ -423,13 +439,27 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                         "Explicit selection exceeds maximum limit of " + maxTargets + ".");
             }
             List<ID> requestedIds = new ArrayList<>(selection.targets().size());
+            Set<ID> seenExplicit = new HashSet<>();
             for (int i = 0; i < selection.targets().size(); i++) {
                 BulkTarget<?> rawTarget = selection.targets().get(i);
                 Object wire = toWireIdentity(codec, rawTarget.id());
                 try {
                     ID domainId = codec.decode(wire);
+                    if (!seenExplicit.add(domainId)) {
+                        throw BulkExecutionException.invalid(
+                                "BULK_TARGET_DUPLICATE", "Duplicate target identity in bulk selection.");
+                    }
                     requestedIds.add(domainId);
-                    normalizedTargets.add(new NormalizedTarget<>(domainId, codec.encode(domainId), rawTarget.expectedVersion(), null));
+                    Object encoded = codec.encode(domainId);
+                    if (WireIdType.serializeWire(encoded).length() > 255) {
+                        throw BulkExecutionException.invalid(
+                                "BULK_TARGET_INVALID",
+                                "Target identity exceeds maximum wire length of 255 characters.");
+                    }
+                    normalizedTargets.add(new NormalizedTarget<>(
+                            domainId, encoded, rawTarget.expectedVersion(), false, null));
+                } catch (BulkExecutionException ex) {
+                    throw ex;
                 } catch (RuntimeException decodeEx) {
                     throw BulkExecutionException.invalid(
                             "BULK_TARGET_INVALID",
@@ -437,7 +467,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 }
             }
             if (!requestedIds.isEmpty()) {
-                domainAllowedIds = new HashSet<>(domain.selectBulkIdentities(null, requestedIds, List.of(), maxTargets));
+                domainAllowedIds = new HashSet<>(
+                        selectIdentitiesSafely(domain, null, requestedIds, List.of(), maxTargets));
             } else {
                 domainAllowedIds = Set.of();
             }
@@ -466,16 +497,19 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 continue;
             }
             try {
+                String expectedVersion = target.resolveVersionFromDomain()
+                        ? domain.currentVersion(target.domainId())
+                        : target.expectedVersion();
                 BulkDomainResourceAdapter.Candidate candidate = evaluator.evaluate(
                         target.domainId(),
                         target.wireId(),
-                        target.expectedVersion(),
+                        expectedVersion,
                         domain,
                         binding.editableFields()
                 );
                 results.add(EvaluatedItem.executable(
                         target.wireId(),
-                        nonNullString(candidate.observedVersion(), target.expectedVersion()),
+                        nonNullString(candidate.observedVersion(), expectedVersion),
                         candidate.plan(),
                         candidate.facts()
                 ));
@@ -506,13 +540,26 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
 
         List<NormalizedItemChange<ID>> normalized = new ArrayList<>(items.size());
         List<ID> requestedIds = new ArrayList<>(items.size());
+        Set<ID> seenIds = new HashSet<>();
         for (BulkItemChange<?> item : items) {
             Object wire = toWireIdentity(codec, item.id());
             try {
                 ID domainId = codec.decode(wire);
+                if (!seenIds.add(domainId)) {
+                    throw BulkExecutionException.invalid(
+                            "BULK_TARGET_DUPLICATE", "Duplicate target identity in bulk selection.");
+                }
                 requestedIds.add(domainId);
+                Object encoded = codec.encode(domainId);
+                if (WireIdType.serializeWire(encoded).length() > 255) {
+                    throw BulkExecutionException.invalid(
+                            "BULK_TARGET_INVALID",
+                            "Target identity exceeds maximum wire length of 255 characters.");
+                }
                 normalized.add(new NormalizedItemChange<>(
-                        domainId, codec.encode(domainId), item.expectedVersion(), item.changes(), null));
+                        domainId, encoded, item.expectedVersion(), item.changes(), null));
+            } catch (BulkExecutionException ex) {
+                throw ex;
             } catch (RuntimeException decodeEx) {
                 throw BulkExecutionException.invalid(
                         "BULK_TARGET_INVALID",
@@ -521,7 +568,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         }
         Set<ID> domainAllowedIds = requestedIds.isEmpty()
                 ? Set.of()
-                : new HashSet<>(domain.selectBulkIdentities(null, requestedIds, List.of(), maxTargets));
+                : new HashSet<>(selectIdentitiesSafely(domain, null, requestedIds, List.of(), maxTargets));
 
         List<EvaluatedItem> results = new ArrayList<>(normalized.size());
         for (NormalizedItemChange<ID> item : normalized) {
@@ -584,8 +631,17 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         if (!properties.isEnabled()) {
             throw BulkExecutionException.disabled();
         }
+        if (isOperationDisabled(context.operationId())) {
+            throw BulkExecutionException.unavailable("Bulk operation is disabled: " + context.operationId());
+        }
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             throw BulkExecutionException.badRequest("BULK_IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required.");
+        }
+        String trimmedIdempotencyKey = idempotencyKey.trim();
+        if (trimmedIdempotencyKey.length() > 255) {
+            throw BulkExecutionException.badRequest(
+                    "BULK_IDEMPOTENCY_KEY_INVALID",
+                    "Idempotency-Key exceeds maximum length of 255 characters.");
         }
         authorizationGuard.checkOperationAllowed(context);
 
@@ -607,7 +663,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 context.resourceKey(),
                 context.operationId(),
                 proposalId,
-                idempotencyKey.trim(),
+                trimmedIdempotencyKey,
                 context.actor(),
                 context.correlationId(),
                 ownerInstanceId,
@@ -723,7 +779,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         try {
             var current = executionStore.findExecution(
                     execution.tenantScope(), execution.resourceKey(), execution.executionId()).orElse(execution);
-            if (current.status().terminal()) {
+            if (current.status().terminal()
+                    || current.status() == org.praxisplatform.uischema.bulk.BulkExecutionStatus.RECONCILIATION_REQUIRED) {
                 return;
             }
             Instant updatedAt = Instant.now();
@@ -863,6 +920,9 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         if (!properties.isEnabled()) {
             throw BulkExecutionException.disabled();
         }
+        if (isOperationDisabled(context.operationId())) {
+            throw BulkExecutionException.unavailable("Bulk operation is disabled: " + context.operationId());
+        }
         requireExecutor(executionMode);
         int maxBytes = effectiveMaxRequestBytes(context);
         try {
@@ -877,6 +937,56 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         } catch (Exception ignored) {
             // Structural payload will still be typed and validated normally.
         }
+    }
+
+    private boolean isOperationDisabled(String operationId) {
+        var override = properties.getOperations().get(operationId);
+        return override != null && Boolean.FALSE.equals(override.getEnabled());
+    }
+
+    private <ID, F> List<ID> selectIdentitiesSafely(
+            BulkDomainResourceAdapter<ID, F> domain,
+            F filter,
+            Collection<ID> included,
+            Collection<ID> excluded,
+            int maxTargets
+    ) {
+        try {
+            List<ID> selected = domain.selectBulkIdentities(filter, included, excluded, maxTargets);
+            return selected == null ? List.of() : selected;
+        } catch (BulkExecutionException ex) {
+            throw ex;
+        } catch (RuntimeException ex) {
+            if (hasCauseOfType(ex, TransactionTimedOutException.class)
+                    || hasCauseOfType(ex, QueryTimeoutException.class)) {
+                throw new BulkExecutionException(
+                        HttpStatus.SERVICE_UNAVAILABLE,
+                        "BULK_SELECTION_TIMEOUT",
+                        "Bulk target selection timed out.",
+                        null,
+                        Map.of(),
+                        ex
+                );
+            }
+            throw BulkExecutionException.invalid(
+                    "BULK_SELECTION_FAILED",
+                    "Bulk target selection failed.");
+        }
+    }
+
+    private static boolean hasCauseOfType(Throwable error, Class<? extends Throwable> expected) {
+        Throwable current = error;
+        int depth = 0;
+        while (current != null && depth++ < 32) {
+            if (expected.isInstance(current)) {
+                return true;
+            }
+            if (current.getCause() == current) {
+                break;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     private BulkExecutor requireExecutor(BulkExecutionMode executionMode) {
@@ -924,7 +1034,15 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             throw BulkExecutionException.invalid("BULK_TARGET_INVALID", "Target id must not be null.");
         }
         try {
-            return codec.readWire(mapper.valueToTree(raw));
+            Object wire = codec.readWire(mapper.valueToTree(raw));
+            if (WireIdType.serializeWire(wire).length() > 255) {
+                throw BulkExecutionException.invalid(
+                        "BULK_TARGET_INVALID",
+                        "Target identity exceeds maximum wire length of 255 characters.");
+            }
+            return wire;
+        } catch (BulkExecutionException ex) {
+            throw ex;
         } catch (RuntimeException ex) {
             throw BulkExecutionException.invalid(
                     "BULK_TARGET_INVALID",
@@ -1015,6 +1133,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             ID domainId,
             Object wireId,
             String expectedVersion,
+            boolean resolveVersionFromDomain,
             Throwable decodeError
     ) {}
 

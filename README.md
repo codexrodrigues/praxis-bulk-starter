@@ -6,9 +6,10 @@ Starter Spring Boot para execucao governada de operacoes em lote em duas fases (
 
 - **Zero PL/pgSQL, triggers ou `SECURITY DEFINER`:** persistencia relacional padrao em **4 tabelas** (`praxis_bulk_proposal`, `praxis_bulk_proposal_item`, `praxis_bulk_execution`, `praxis_bulk_execution_item`) gerenciada por Flyway padrao (`postgresql` / `h2`).
 - **Auto-descoberta + Capabilities:** implementa `BulkCapabilityContractProvider` do `praxis-metadata-starter`, projetando `GET /capabilities` e `GET /actions` diretamente dos controllers sem publicacao CAS em banco.
-- **Execucao Spring padrao:** `SpringSyncBulkExecutor` usa `TransactionTemplate` (`PER_ITEM` com `REQUIRES_NEW` e gravacao incremental de recibos; `ATOMIC` com `REQUIRED` e suporte a `BulkAtomicCommandHandler`).
-- **Multi-tenant & `schema-per-tenant`:** `JdbcBulkStore` qualifica explicitamente o schema configurado (`praxis.bulk.schema`) e impoe autorizacao fail-closed na leitura (`actor == ownerActor` + hook por pagina sobre `facts`).
-- **Isolamento opcional de `DataSource`:** compartilha o banco primario por padrao ou cria `bulkDataSource` / `bulkTransactionManager` dedicados ao configurar `praxis.bulk.datasource.url`.
+- **Execucao Spring padrao:** `SpringSyncBulkExecutor` usa `TransactionTemplate` (`PER_ITEM` com `REQUIRES_NEW` e gravacao incremental de recibos + renovacao de lease; `ATOMIC` com `REQUIRES_NEW`, rollback completo e suporte a `BulkAtomicCommandHandler`).
+- **Multi-tenant & `schema-per-tenant`:** `JdbcBulkStore` qualifica explicitamente o schema configurado (`praxis.bulk.schema`), ignora headers `X-Tenant-Realm` / `X-Tenant-ID` por padrao (habilite apenas atras de proxy/gateway confiavel com `praxis.bulk.trust-tenant-headers=true`), escopa idempotencia por `(tenantScope, actor, operationId, idempotencyKey)` e impoe autorizacao fail-closed na leitura e confirmacao (`actor == ownerActor` + hook por pagina sobre `facts`).
+- **Isolamento opcional de `DataSource`:** compartilha o banco primario por padrao (recomenda-se `spring.jpa.open-in-view=false` ou dimensionamento de pool adequado ao `REQUIRES_NEW`) ou cria `bulkDataSource` / `bulkTransactionManager` dedicados ao configurar `praxis.bulk.datasource.url`. Em PostgreSQL com Flyway, inclua `org.flywaydb:flyway-database-postgresql`.
+- **Controllers suportados:** `AbstractBulkResourceController` e `AbstractBulkDuplicateDraftResourceController` (combinando `/duplicate-draft` com os endpoints canonicos bulk).
 
 ## Configuracao basica (`application.yml`)
 
@@ -20,6 +21,10 @@ praxis:
     schema: praxis_bulk
     default-max-targets: 200
     proposal-ttl: 10m
+    trust-tenant-headers: false
     flyway:
       enabled: false
+    maintenance:
+      schedule-enabled: false
+      fixed-delay: 5m
 ```

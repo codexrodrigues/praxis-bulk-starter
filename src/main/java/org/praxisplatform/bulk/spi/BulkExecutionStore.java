@@ -46,9 +46,11 @@ public interface BulkExecutionStore {
     }
 
     /**
-     * Atomically resolves HTTP idempotency (always first), checks active concurrency quotas, and
-     * consumes a READY unexpired proposal into a new RUNNING execution row without burning the
-     * proposal if concurrency quotas reject the confirmation.
+     * Atomically resolves HTTP idempotency (per {@code tenantScope, actor, operationId, idempotencyKey})
+     * and consumes a READY unexpired proposal into a new RUNNING execution row via database unique
+     * constraints and {@code FOR UPDATE}. Active concurrency quotas are checked inside the
+     * reservation transaction (best-effort under {@code READ COMMITTED} across distinct proposals)
+     * without burning the proposal when quotas reject the confirmation.
      */
     ConfirmReservation reserveConfirmation(
             String tenantScope,
@@ -95,6 +97,15 @@ public interface BulkExecutionStore {
     );
 
     boolean markCancelRequested(String tenantScope, String resourceKey, UUID executionId, Instant now);
+
+    default boolean renewLease(
+            UUID executionId,
+            String ownerInstanceId,
+            Instant leaseExpiresAt,
+            Instant updatedAt
+    ) {
+        return true;
+    }
 
     int reconcileExpiredLeases(Instant leaseCutoff, Instant now, int limit);
 

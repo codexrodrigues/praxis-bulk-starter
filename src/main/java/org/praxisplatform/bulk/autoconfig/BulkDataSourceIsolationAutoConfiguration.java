@@ -5,6 +5,9 @@ import com.zaxxer.hikari.HikariDataSource;
 import java.net.URI;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -137,6 +140,17 @@ public class BulkDataSourceIsolationAutoConfiguration {
         );
     }
 
+    private static final Set<String> INFRASTRUCTURE_BEAN_NAMES = Set.of(
+            "configDataSource",
+            "configJdbcTemplate",
+            "configNamedParameterJdbcTemplate",
+            "configTransactionManager"
+    );
+    private static final Pattern PG_SCHEMA_HINT =
+            Pattern.compile("(?:^|[?&])currentSchema=([^&;#]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern H2_SCHEMA_HINT =
+            Pattern.compile(";SCHEMA=([^;&?#]+)", Pattern.CASE_INSENSITIVE);
+
     private static void markNonBulkPrimary(
             ConfigurableListableBeanFactory beanFactory,
             Class<?> beanType,
@@ -148,7 +162,9 @@ public class BulkDataSourceIsolationAutoConfiguration {
             return;
         }
         boolean hasPrimary = false;
-        String fallbackCandidate = null;
+        String preferredCandidate = null;
+        String regularCandidate = null;
+        String infrastructureCandidate = null;
         int nonBulkCount = 0;
         for (String name : names) {
             if (!beanFactory.containsBeanDefinition(name)) {
@@ -160,17 +176,26 @@ public class BulkDataSourceIsolationAutoConfiguration {
             }
             if (!bulkBeanName.equals(name)) {
                 nonBulkCount++;
-                if (preferredPrimaryName.equals(name) || fallbackCandidate == null) {
-                    fallbackCandidate = name;
+                if (INFRASTRUCTURE_BEAN_NAMES.contains(name)) {
+                    if (infrastructureCandidate == null) {
+                        infrastructureCandidate = name;
+                    }
+                } else if (preferredPrimaryName.equals(name)) {
+                    preferredCandidate = name;
+                } else if (regularCandidate == null) {
+                    regularCandidate = name;
                 }
             }
         }
-        if (!hasPrimary && nonBulkCount > 0 && fallbackCandidate != null) {
-            beanFactory.getBeanDefinition(fallbackCandidate).setPrimary(true);
+        String chosen = preferredCandidate != null
+                ? preferredCandidate
+                : (regularCandidate != null ? regularCandidate : infrastructureCandidate);
+        if (!hasPrimary && nonBulkCount > 0 && chosen != null) {
+            beanFactory.getBeanDefinition(chosen).setPrimary(true);
         }
     }
 
-    private static void verifyDistinctFromPrimary(
+    static void verifyDistinctFromPrimary(
             PraxisBulkProperties.DataSourceProperties props,
             PraxisBulkProperties rootProperties,
             Environment environment,
@@ -183,8 +208,14 @@ public class BulkDataSourceIsolationAutoConfiguration {
         String primaryUser = trimToNull(environment.getProperty("spring.datasource.username"));
         String bulkUser = trimToNull(props.getUsername());
         String primarySchema = trimToNull(environment.getProperty("spring.jpa.properties.hibernate.default_schema"));
+        if (primarySchema == null) {
+            primarySchema = extractSchemaHint(primaryUrl);
+        }
         String bulkSchema = trimToNull(
                 StringUtils.hasText(props.getSchema()) ? props.getSchema() : rootProperties.getSchema());
+        if (bulkSchema == null) {
+            bulkSchema = extractSchemaHint(bulkUrl);
+        }
 
         if (normalizeTarget(primaryUrl.trim()).equals(normalizeTarget(bulkUrl.trim()))
                 && Objects.equals(primaryUser, bulkUser)
@@ -192,6 +223,21 @@ public class BulkDataSourceIsolationAutoConfiguration {
             throw new IllegalStateException(
                     "praxis.bulk.datasource must target an isolated database, schema, or role distinct from spring.datasource.");
         }
+    }
+
+    private static String extractSchemaHint(String jdbcUrl) {
+        if (!StringUtils.hasText(jdbcUrl)) {
+            return null;
+        }
+        Matcher pg = PG_SCHEMA_HINT.matcher(jdbcUrl);
+        if (pg.find()) {
+            return trimToNull(pg.group(1));
+        }
+        Matcher h2 = H2_SCHEMA_HINT.matcher(jdbcUrl);
+        if (h2.find()) {
+            return trimToNull(h2.group(1));
+        }
+        return null;
     }
 
     static String normalizeTarget(String jdbcUrl) {

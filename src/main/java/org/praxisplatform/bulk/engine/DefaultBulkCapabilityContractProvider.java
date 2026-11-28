@@ -29,8 +29,6 @@ import org.praxisplatform.uischema.capability.CanonicalCapabilityResolver;
 import org.praxisplatform.uischema.openapi.CanonicalOpenApiGroupSnapshot;
 import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
 import org.praxisplatform.uischema.openapi.CanonicalOperationResolver;
-import org.praxisplatform.uischema.openapi.CanonicalRequestBodyBinding;
-import org.praxisplatform.uischema.openapi.CanonicalRequestSchema;
 import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
 import org.praxisplatform.uischema.schema.CanonicalSchemaRef;
 import org.praxisplatform.uischema.schema.SchemaReferenceResolver;
@@ -161,6 +159,19 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
             ActionDefinition action,
             CanonicalOpenApiGroupSnapshot.CaptureScope scope
     ) {
+        BulkResourceBinding<?, ?> resourceBinding = bindingResolver.resolve(binding.resourceKey()).orElse(null);
+        if (resourceBinding == null) {
+            log.debug("Skipping bulk contract projection for {} / {}: no BulkResourceBinding registered",
+                    binding.resourceKey(), binding.confirmationOperationId());
+            return null;
+        }
+        if (binding.mode() == BulkMode.DOMAIN_COMMAND
+                && !resourceBinding.commandAdapters().containsKey(binding.confirmationOperationId())) {
+            log.debug("Skipping domain command contract projection for {} / {}: no BulkDomainCommandAdapter registered",
+                    binding.resourceKey(), binding.confirmationOperationId());
+            return null;
+        }
+
         Class<?> controllerType = binding.confirmationHandler().getBeanType();
         BulkResourceOperations declaration =
                 AnnotatedElementUtils.findMergedAnnotation(controllerType, BulkResourceOperations.class);
@@ -201,7 +212,7 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
 
         BulkExecutionContract.EditableFields editableFields = null;
         if (binding.mode() != BulkMode.DOMAIN_COMMAND) {
-            editableFields = resolveEditableFields(binding, snapshot);
+            editableFields = resolveEditableFields(binding, resourceBinding, snapshot);
             if (editableFields == null) {
                 return null;
             }
@@ -225,7 +236,8 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
                         ? List.of(BulkSelectionMode.EXPLICIT, BulkSelectionMode.QUERY)
                         : List.of(BulkSelectionMode.EXPLICIT);
 
-        BulkExecutionContract.Limits limits = resolveLimits(binding.confirmationOperationId(), binding.atomicity());
+        BulkExecutionContract.Limits limits = resolveLimits(
+                binding.confirmationOperationId(), binding.atomicity(), action);
 
         return new BulkExecutionContract(
                 binding.mode(),
@@ -267,6 +279,7 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
 
     private BulkExecutionContract.EditableFields resolveEditableFields(
             BulkOperationBinding binding,
+            BulkResourceBinding<?, ?> resourceBinding,
             CanonicalOpenApiGroupSnapshot snapshot
     ) {
         HandlerMethod updateHandler = binding.updateSourceHandler().orElse(null);
@@ -278,14 +291,21 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
         if (putRef == null) {
             return null;
         }
-        CanonicalSchemaRef putReq = snapshot.resolveFilteredProjection(
-                putRef, "request", schemaReferences, capabilities, null, null).reference();
+        var putProjection = snapshot.resolveFilteredProjection(
+                putRef, "request", schemaReferences, capabilities, null, null);
+        CanonicalSchemaRef putReq = putProjection.reference();
 
-        BulkEditableFields compiled = bindingResolver.resolve(binding.resourceKey())
-                .map(BulkResourceBinding::editableFields)
-                .orElseGet(() -> compileEditableFields(binding, putRef, snapshot));
-
+        BulkEditableFields compiled = resourceBinding.editableFields();
         if (compiled == null || compiled.writableFields(binding.mode()).isEmpty()) {
+            return null;
+        }
+        var putSchema = putProjection.evidence().has("resolvedSchema")
+                ? putProjection.evidence().path("resolvedSchema")
+                : putProjection.evidence().path("schema");
+        var propertiesNode = putSchema.path("properties");
+        if (compiled.writableFields(binding.mode()).stream().anyMatch(field -> !propertiesNode.has(field))) {
+            log.debug("Skipping bulk contract projection for {} / {}: filtered unit PUT does not materialize editable fields",
+                    binding.resourceKey(), binding.confirmationOperationId());
             return null;
         }
         return new BulkExecutionContract.EditableFields(
@@ -293,23 +313,6 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
                 putReq,
                 compiled.writableFields(binding.mode()).stream().sorted().toList(),
                 compiled.clearableFields(binding.mode()).stream().sorted().toList()
-        );
-    }
-
-    private BulkEditableFields compileEditableFields(
-            BulkOperationBinding binding,
-            CanonicalOperationRef putRef,
-            CanonicalOpenApiGroupSnapshot snapshot
-    ) {
-        CanonicalRequestBodyBinding bodyBinding = operationResolver.requireResourceRequestBody(
-                binding.resourceKey(), putRef, mapper.getTypeFactory(), snapshot);
-        CanonicalRequestSchema requestSchema = snapshot.requireRequestSchema(putRef);
-        return BulkEditableFields.compile(
-                mapper,
-                bodyBinding.bodyType(),
-                requestSchema.schema(),
-                requestSchema.specVersion(),
-                binding.protectedUpdateFields()
         );
     }
 
@@ -336,7 +339,8 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
 
     private BulkExecutionContract.Limits resolveLimits(
             String operationId,
-            ActionCollectionAtomicity atomicity
+            ActionCollectionAtomicity atomicity,
+            ActionDefinition action
     ) {
         var override = properties.getOperations().get(operationId);
         int ceiling = atomicity == ActionCollectionAtomicity.ATOMIC ? 50 : 200;
@@ -346,6 +350,13 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
                 ? properties.getAtomicMaxTargets()
                 : properties.getDefaultMaxTargets());
         int maxTargets = Math.max(1, Math.min(ceiling, configuredMaxTargets));
+        if (action != null
+                && action.execution() != null
+                && action.execution().selection() != null
+                && action.execution().selection().maxItems() != null
+                && action.execution().selection().maxItems() > 0) {
+            maxTargets = Math.max(1, Math.min(maxTargets, action.execution().selection().maxItems()));
+        }
 
         int maxRequestBytes = (override != null && override.getMaxRequestBytes() != null)
                 ? override.getMaxRequestBytes()

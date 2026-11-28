@@ -50,34 +50,84 @@ public class PraxisBulkProperties {
     public void setSchema(String schema) { this.schema = schema == null ? "" : schema.trim(); }
 
     public int getDefaultMaxTargets() { return defaultMaxTargets; }
-    public void setDefaultMaxTargets(int defaultMaxTargets) { this.defaultMaxTargets = defaultMaxTargets; }
+    public void setDefaultMaxTargets(int defaultMaxTargets) {
+        if (defaultMaxTargets < 1) {
+            throw new IllegalArgumentException("praxis.bulk.default-max-targets must be >= 1");
+        }
+        this.defaultMaxTargets = defaultMaxTargets;
+    }
 
     public int getAtomicMaxTargets() { return atomicMaxTargets; }
-    public void setAtomicMaxTargets(int atomicMaxTargets) { this.atomicMaxTargets = atomicMaxTargets; }
+    public void setAtomicMaxTargets(int atomicMaxTargets) {
+        if (atomicMaxTargets < 1) {
+            throw new IllegalArgumentException("praxis.bulk.atomic-max-targets must be >= 1");
+        }
+        this.atomicMaxTargets = atomicMaxTargets;
+    }
 
     public int getDefaultPageSize() { return defaultPageSize; }
-    public void setDefaultPageSize(int defaultPageSize) { this.defaultPageSize = defaultPageSize; }
+    public void setDefaultPageSize(int defaultPageSize) {
+        if (defaultPageSize < 1) {
+            throw new IllegalArgumentException("praxis.bulk.default-page-size must be >= 1");
+        }
+        this.defaultPageSize = defaultPageSize;
+    }
 
     public int getMaxPageSize() { return maxPageSize; }
-    public void setMaxPageSize(int maxPageSize) { this.maxPageSize = maxPageSize; }
+    public void setMaxPageSize(int maxPageSize) {
+        if (maxPageSize < 1) {
+            throw new IllegalArgumentException("praxis.bulk.max-page-size must be >= 1");
+        }
+        this.maxPageSize = maxPageSize;
+    }
 
     public int getMaxRequestBytes() { return maxRequestBytes; }
-    public void setMaxRequestBytes(int maxRequestBytes) { this.maxRequestBytes = maxRequestBytes; }
+    public void setMaxRequestBytes(int maxRequestBytes) {
+        if (maxRequestBytes < 1024) {
+            throw new IllegalArgumentException("praxis.bulk.max-request-bytes must be >= 1024");
+        }
+        this.maxRequestBytes = maxRequestBytes;
+    }
 
     public Duration getProposalTtl() { return proposalTtl; }
-    public void setProposalTtl(Duration proposalTtl) { this.proposalTtl = proposalTtl; }
+    public void setProposalTtl(Duration proposalTtl) {
+        if (proposalTtl == null || proposalTtl.compareTo(Duration.ZERO) <= 0) {
+            throw new IllegalArgumentException("praxis.bulk.proposal-ttl must be > 0");
+        }
+        this.proposalTtl = proposalTtl;
+    }
 
     public Duration getUnitDeadline() { return unitDeadline; }
-    public void setUnitDeadline(Duration unitDeadline) { this.unitDeadline = unitDeadline; }
+    public void setUnitDeadline(Duration unitDeadline) {
+        if (unitDeadline == null || unitDeadline.compareTo(Duration.ZERO) <= 0) {
+            throw new IllegalArgumentException("praxis.bulk.unit-deadline must be > 0");
+        }
+        this.unitDeadline = unitDeadline;
+    }
 
     public Duration getExecutionLeaseDuration() { return executionLeaseDuration; }
-    public void setExecutionLeaseDuration(Duration executionLeaseDuration) { this.executionLeaseDuration = executionLeaseDuration; }
+    public void setExecutionLeaseDuration(Duration executionLeaseDuration) {
+        if (executionLeaseDuration == null || executionLeaseDuration.compareTo(Duration.ZERO) <= 0) {
+            throw new IllegalArgumentException("praxis.bulk.execution-lease-duration must be > 0");
+        }
+        this.executionLeaseDuration = executionLeaseDuration;
+    }
 
     public Duration getProposalRetention() { return proposalRetention; }
-    public void setProposalRetention(Duration proposalRetention) { this.proposalRetention = proposalRetention; }
+    public void setProposalRetention(Duration proposalRetention) {
+        if (proposalRetention == null || proposalRetention.isNegative()) {
+            throw new IllegalArgumentException("praxis.bulk.proposal-retention must not be negative");
+        }
+        this.proposalRetention = proposalRetention;
+    }
 
     public Duration getExecutionRetention() { return executionRetention; }
-    public void setExecutionRetention(Duration executionRetention) { this.executionRetention = executionRetention; }
+    public void setExecutionRetention(Duration executionRetention) {
+        if (executionRetention == null || executionRetention.isNegative()) {
+            throw new IllegalArgumentException("praxis.bulk.execution-retention must not be negative");
+        }
+        this.executionRetention = executionRetention;
+    }
 
     public int getMaxConcurrentPerTenant() { return maxConcurrentPerTenant; }
     public void setMaxConcurrentPerTenant(int maxConcurrentPerTenant) { this.maxConcurrentPerTenant = maxConcurrentPerTenant; }
@@ -86,7 +136,12 @@ public class PraxisBulkProperties {
     public void setMaxConcurrentGlobal(int maxConcurrentGlobal) { this.maxConcurrentGlobal = maxConcurrentGlobal; }
 
     public int getMaintenanceBatchSize() { return maintenanceBatchSize; }
-    public void setMaintenanceBatchSize(int maintenanceBatchSize) { this.maintenanceBatchSize = maintenanceBatchSize; }
+    public void setMaintenanceBatchSize(int maintenanceBatchSize) {
+        if (maintenanceBatchSize < 1) {
+            throw new IllegalArgumentException("praxis.bulk.maintenance-batch-size must be >= 1");
+        }
+        this.maintenanceBatchSize = maintenanceBatchSize;
+    }
 
     public String getInstanceId() { return instanceId; }
     public void setInstanceId(String instanceId) { this.instanceId = instanceId == null ? "" : instanceId.trim(); }
@@ -137,13 +192,33 @@ public class PraxisBulkProperties {
         public Boolean getEnabled() { return enabled; }
         public void setEnabled(Boolean enabled) { this.enabled = enabled; }
         public Integer getMaxTargets() { return maxTargets; }
-        public void setMaxTargets(Integer maxTargets) { this.maxTargets = maxTargets; }
+        public void setMaxTargets(Integer maxTargets) {
+            if (maxTargets != null && maxTargets < 1) {
+                throw new IllegalArgumentException("praxis.bulk.operations.*.max-targets must be >= 1");
+            }
+            this.maxTargets = maxTargets;
+        }
         public Integer getMaxRequestBytes() { return maxRequestBytes; }
-        public void setMaxRequestBytes(Integer maxRequestBytes) { this.maxRequestBytes = maxRequestBytes; }
+        public void setMaxRequestBytes(Integer maxRequestBytes) {
+            if (maxRequestBytes != null && maxRequestBytes < 1024) {
+                throw new IllegalArgumentException("praxis.bulk.operations.*.max-request-bytes must be >= 1024");
+            }
+            this.maxRequestBytes = maxRequestBytes;
+        }
         public Duration getProposalTtl() { return proposalTtl; }
-        public void setProposalTtl(Duration proposalTtl) { this.proposalTtl = proposalTtl; }
+        public void setProposalTtl(Duration proposalTtl) {
+            if (proposalTtl != null && proposalTtl.compareTo(Duration.ZERO) <= 0) {
+                throw new IllegalArgumentException("praxis.bulk.operations.*.proposal-ttl must be > 0");
+            }
+            this.proposalTtl = proposalTtl;
+        }
         public Duration getUnitDeadline() { return unitDeadline; }
-        public void setUnitDeadline(Duration unitDeadline) { this.unitDeadline = unitDeadline; }
+        public void setUnitDeadline(Duration unitDeadline) {
+            if (unitDeadline != null && unitDeadline.compareTo(Duration.ZERO) <= 0) {
+                throw new IllegalArgumentException("praxis.bulk.operations.*.unit-deadline must be > 0");
+            }
+            this.unitDeadline = unitDeadline;
+        }
     }
 
     public static class FlywayProperties {

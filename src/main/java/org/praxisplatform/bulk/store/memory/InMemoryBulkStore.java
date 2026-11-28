@@ -29,7 +29,7 @@ import org.praxisplatform.uischema.dto.CursorPage;
  */
 public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore {
 
-    private record IdempotencyKey(String tenantScope, String operationId, String key) {}
+    private record IdempotencyKey(String tenantScope, String actor, String operationId, String key) {}
 
     private final Map<UUID, StoredBulkProposal> proposals = new ConcurrentHashMap<>();
     private final Map<UUID, List<StoredBulkProposalItem>> proposalItems = new ConcurrentHashMap<>();
@@ -140,7 +140,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
             Instant now
     ) {
         synchronized (lock) {
-            IdempotencyKey key = new IdempotencyKey(tenantScope, operationId, idempotencyKey);
+            IdempotencyKey key = new IdempotencyKey(tenantScope, actor, operationId, idempotencyKey);
             UUID existingId = executionByIdempotency.get(key);
             if (existingId != null) {
                 StoredBulkExecution existing = executions.get(existingId);
@@ -283,7 +283,10 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
     ) {
         synchronized (lock) {
             StoredBulkExecution current = executions.get(executionId);
-            if (current == null) {
+            if (current == null
+                    || (current.status() != BulkExecutionStatus.QUEUED
+                    && current.status() != BulkExecutionStatus.RUNNING
+                    && current.status() != BulkExecutionStatus.CANCEL_REQUESTED)) {
                 return;
             }
             executions.put(executionId, new StoredBulkExecution(
@@ -397,6 +400,52 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
     }
 
     @Override
+    public boolean renewLease(
+            UUID executionId,
+            String ownerInstanceId,
+            Instant leaseExpiresAt,
+            Instant updatedAt
+    ) {
+        if (ownerInstanceId == null || ownerInstanceId.isBlank()) {
+            return false;
+        }
+        synchronized (lock) {
+            StoredBulkExecution current = executions.get(executionId);
+            if (current == null
+                    || !ownerInstanceId.equals(current.ownerInstanceId())
+                    || (current.status() != BulkExecutionStatus.QUEUED
+                    && current.status() != BulkExecutionStatus.RUNNING
+                    && current.status() != BulkExecutionStatus.CANCEL_REQUESTED)) {
+                return false;
+            }
+            executions.put(executionId, new StoredBulkExecution(
+                    current.executionId(),
+                    current.proposalId(),
+                    current.tenantScope(),
+                    current.resourceKey(),
+                    current.operationId(),
+                    current.operationRef(),
+                    current.idempotencyKey(),
+                    current.mode(),
+                    current.executionMode(),
+                    current.atomicity(),
+                    current.status(),
+                    current.actor(),
+                    current.correlationId(),
+                    current.ownerInstanceId(),
+                    leaseExpiresAt,
+                    current.batchJobExecutionId(),
+                    current.totals(),
+                    current.diagnostics(),
+                    current.createdAt(),
+                    updatedAt,
+                    current.terminalAt()
+            ));
+            return true;
+        }
+    }
+
+    @Override
     public int reconcileExpiredLeases(Instant leaseCutoff, Instant now, int limit) {
         synchronized (lock) {
             int count = 0;
@@ -461,7 +510,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                 executionItems.remove(id);
                 if (removed != null) {
                     executionByIdempotency.remove(new IdempotencyKey(
-                            removed.tenantScope(), removed.operationId(), removed.idempotencyKey()));
+                            removed.tenantScope(), removed.actor(), removed.operationId(), removed.idempotencyKey()));
                 }
             }
             return toDelete.size();

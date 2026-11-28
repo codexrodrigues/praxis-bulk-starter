@@ -24,6 +24,7 @@ import org.praxisplatform.bulk.engine.SpringSyncBulkExecutor;
 import org.praxisplatform.bulk.model.StoredBulkProposal;
 import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
+import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
 import org.praxisplatform.bulk.store.jdbc.JdbcBulkStore;
 import org.praxisplatform.bulk.store.memory.InMemoryBulkStore;
@@ -39,8 +40,13 @@ import org.praxisplatform.uischema.annotation.WorkflowAction;
 import org.praxisplatform.uischema.bulk.BulkCapabilityContractProvider;
 import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
+import org.praxisplatform.uischema.bulk.BulkDomainCommandAdapter;
+import org.praxisplatform.uischema.bulk.BulkDomainResourceAdapter;
+import org.praxisplatform.uischema.bulk.BulkEditableFields;
 import org.praxisplatform.uischema.bulk.BulkExecution;
 import org.praxisplatform.uischema.bulk.BulkExecutionMode;
+import org.praxisplatform.uischema.bulk.BulkIdentityCodec;
+import org.praxisplatform.uischema.bulk.BulkIdentityCodecs;
 import org.praxisplatform.uischema.bulk.BulkMode;
 import org.praxisplatform.uischema.bulk.BulkProposal;
 import org.praxisplatform.uischema.bulk.BulkProposalStatus;
@@ -330,6 +336,74 @@ class BulkDataSourceIsolationAutoConfigurationTest {
                 });
     }
 
+    @Test
+    void markNonBulkPrimarySkipsConfigInfrastructureBeansAndVerifyDistinctAllowsDifferentCurrentSchema() throws Exception {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        BulkDataSourceIsolationAutoConfiguration.class,
+                        PraxisBulkAutoConfiguration.class
+                ))
+                .withUserConfiguration(ConfigAndAppInfraConfig.class)
+                .withBean(ObjectMapper.class, ObjectMapper::new)
+                .withPropertyValues(
+                        "spring.datasource.url=jdbc:h2:mem:app_ds;DB_CLOSE_DELAY=-1",
+                        "spring.datasource.username=sa",
+                        "spring.datasource.password=",
+                        "praxis.bulk.datasource.url=jdbc:h2:mem:bulk_ds;DB_CLOSE_DELAY=-1",
+                        "praxis.bulk.datasource.username=sa",
+                        "praxis.bulk.datasource.password="
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(DataSource.class))
+                            .isSameAs(context.getBean("appSecondaryDataSource", DataSource.class));
+                    assertThat(context.getBean(PlatformTransactionManager.class))
+                            .isSameAs(context.getBean("appSecondaryTxManager", PlatformTransactionManager.class));
+                });
+
+        // verifyDistinctFromPrimary permits shared PostgreSQL host/db when ?currentSchema= differs,
+        // and rejects when both point to the same ?currentSchema=
+        var props = new PraxisBulkProperties();
+        props.getDatasource().setUsername("erp");
+        props.getDatasource().setUrl("jdbc:postgresql://db:5432/erp?currentSchema=praxis_bulk");
+        var diffSchemaEnv = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("spring.datasource.url", "jdbc:postgresql://db:5432/erp?currentSchema=public")
+                .withProperty("spring.datasource.username", "erp");
+        BulkDataSourceIsolationAutoConfiguration.verifyDistinctFromPrimary(
+                props.getDatasource(), props, diffSchemaEnv, props.getDatasource().getUrl());
+
+        var sameSchemaEnv = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("spring.datasource.url", "jdbc:postgresql://db:5432/erp?currentSchema=praxis_bulk")
+                .withProperty("spring.datasource.username", "erp");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                BulkDataSourceIsolationAutoConfiguration.verifyDistinctFromPrimary(
+                        props.getDatasource(), props, sameSchemaEnv, props.getDatasource().getUrl()))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Configuration
+    static class ConfigAndAppInfraConfig {
+        @Bean(name = "configDataSource")
+        DataSource configDataSource() {
+            return new DriverManagerDataSource("jdbc:h2:mem:cfg_ds;DB_CLOSE_DELAY=-1", "sa", "");
+        }
+
+        @Bean(name = "appSecondaryDataSource")
+        DataSource appSecondaryDataSource() {
+            return new DriverManagerDataSource("jdbc:h2:mem:app_ds;DB_CLOSE_DELAY=-1", "sa", "");
+        }
+
+        @Bean(name = "configTransactionManager")
+        PlatformTransactionManager configTransactionManager() {
+            return new StubTxManager();
+        }
+
+        @Bean(name = "appSecondaryTxManager")
+        PlatformTransactionManager appSecondaryTxManager() {
+            return new StubTxManager();
+        }
+    }
+
     @Configuration
     static class DualHostTransactionManagersConfig {
 
@@ -401,6 +475,32 @@ class BulkDataSourceIsolationAutoConfigurationTest {
                 @Override public String getOrComputeSchemaHash(String id, Supplier<JsonNode> supplier) { return "h"; }
                 @Override public void clearCaches() {}
             };
+        }
+
+        @Bean
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        BulkResourceBinding<Long, AutoItemFilter> itemsBulkResourceBinding(ObjectMapper mapper) throws Exception {
+            ObjectNode putSchema = (ObjectNode) mapper.readTree("""
+                    {
+                      "type": "object",
+                      "properties": {
+                        "department": { "type": ["string", "null"] },
+                        "status": { "type": "string" }
+                      }
+                    }
+                    """);
+            BulkEditableFields editable = BulkEditableFields.compile(
+                    mapper,
+                    mapper.constructType(AutoItemUpdateDto.class),
+                    putSchema,
+                    io.swagger.v3.oas.models.SpecVersion.V31,
+                    java.util.Set.of());
+            return new BulkResourceBinding<>(
+                    "hr.items",
+                    Mockito.mock(BulkDomainResourceAdapter.class),
+                    (BulkIdentityCodec) BulkIdentityCodecs.longs(),
+                    editable,
+                    Map.of("hr.items.bulk-approve", Mockito.mock(BulkDomainCommandAdapter.class)));
         }
 
         private static void addOp(

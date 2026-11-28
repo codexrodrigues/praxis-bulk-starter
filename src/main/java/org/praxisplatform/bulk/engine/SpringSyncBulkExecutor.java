@@ -1,5 +1,6 @@
 package org.praxisplatform.bulk.engine;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -40,7 +41,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /**
  * Synchronous Spring executor using {@link PlatformTransactionManager} directly:
  * {@code PROPAGATION_REQUIRES_NEW} + incremental receipt persistence for {@code PER_ITEM}, and
- * {@code PROPAGATION_REQUIRED} + complete rollback handling for {@code ATOMIC}.
+ * {@code PROPAGATION_REQUIRES_NEW} + complete rollback handling for {@code ATOMIC}.
  */
 public class SpringSyncBulkExecutor implements BulkExecutor {
 
@@ -130,89 +131,121 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
         txTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         txTemplate.setTimeout(deadlineSeconds);
         Instant referenceInstant = Instant.now();
+        Duration leaseDuration = properties.getExecutionLeaseDuration();
+        long renewIntervalMillis = Math.max(1_000L, leaseDuration.toMillis() / 2L);
+        Instant nextRenewalAt = referenceInstant.plusMillis(renewIntervalMillis);
+        boolean leaseLost = false;
 
-        for (int i = 0; i < items.size(); i++) {
-            if (executionStore.isCancelRequested(execution.executionId())) {
-                cancelled = true;
-                ResourceCommandMessage cancelMsg = new ResourceCommandMessage(
-                        ResourceCommandErrorCategory.UNAVAILABLE,
-                        "BULK_EXECUTION_CANCELLED",
-                        "Bulk execution was cancelled before this target was processed.",
-                        null,
-                        Map.of()
-                );
-                for (int j = i; j < items.size(); j++) {
-                    StoredBulkProposalItem remaining = items.get(j);
-                    executionStore.recordItemResult(
+        try {
+            for (int i = 0; i < items.size(); i++) {
+                Instant loopNow = Instant.now();
+                if (!loopNow.isBefore(nextRenewalAt)) {
+                    boolean renewed = executionStore.renewLease(
                             execution.executionId(),
-                            new StoredBulkExecutionItem(
-                                    execution.executionId(),
-                                    remaining.ordinal(),
-                                    remaining.targetWireId(),
-                                    remaining.targetWireIdType(),
-                                    BulkItemStatus.NOT_PROCESSED,
-                                    remaining.facts(),
-                                    List.of(cancelMsg),
-                                    Instant.now()
-                            )
+                            execution.ownerInstanceId(),
+                            loopNow.plus(leaseDuration),
+                            loopNow
                     );
-                    notProcessed++;
-                }
-                break;
-            }
-
-            StoredBulkProposalItem item = items.get(i);
-            ItemOutcome outcome;
-            try {
-                outcome = txTemplate.execute(status -> {
-                    try {
-                        return applySingleTarget(context, binding, item, referenceInstant);
-                    } catch (Throwable failure) {
-                        status.setRollbackOnly();
-                        var translated = diagnosticTranslator.translate(context, failure);
-                        return new ItemOutcome(translated.itemStatus(), List.of(translated.message()));
+                    if (!renewed) {
+                        leaseLost = true;
+                        break;
                     }
-                });
-            } catch (Throwable commitOrTxFailure) {
-                var translated = diagnosticTranslator.translate(context, commitOrTxFailure);
-                outcome = new ItemOutcome(translated.itemStatus(), List.of(translated.message()));
-            }
+                    nextRenewalAt = loopNow.plusMillis(renewIntervalMillis);
+                }
 
-            if (outcome == null) {
-                outcome = new ItemOutcome(
-                        BulkItemStatus.INVALID,
-                        List.of(new ResourceCommandMessage(
-                                ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
-                                "BULK_TARGET_INVALID",
-                                "Target execution produced no outcome.",
-                                null,
-                                Map.of()))
+                if (executionStore.isCancelRequested(execution.executionId())) {
+                    cancelled = true;
+                    ResourceCommandMessage cancelMsg = new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.UNAVAILABLE,
+                            "BULK_EXECUTION_CANCELLED",
+                            "Bulk execution was cancelled before this target was processed.",
+                            null,
+                            Map.of()
+                    );
+                    for (int j = i; j < items.size(); j++) {
+                        StoredBulkProposalItem remaining = items.get(j);
+                        executionStore.recordItemResult(
+                                execution.executionId(),
+                                new StoredBulkExecutionItem(
+                                        execution.executionId(),
+                                        remaining.ordinal(),
+                                        remaining.targetWireId(),
+                                        remaining.targetWireIdType(),
+                                        BulkItemStatus.NOT_PROCESSED,
+                                        remaining.facts(),
+                                        List.of(cancelMsg),
+                                        Instant.now()
+                                )
+                        );
+                        notProcessed++;
+                    }
+                    break;
+                }
+
+                StoredBulkProposalItem item = items.get(i);
+                ItemOutcome outcome;
+                try {
+                    outcome = txTemplate.execute(status -> {
+                        try {
+                            return applySingleTarget(context, binding, item, referenceInstant);
+                        } catch (Throwable failure) {
+                            status.setRollbackOnly();
+                            var translated = diagnosticTranslator.translate(context, failure);
+                            return new ItemOutcome(translated.itemStatus(), List.of(translated.message()));
+                        }
+                    });
+                } catch (Throwable commitOrTxFailure) {
+                    var translated = diagnosticTranslator.translate(context, commitOrTxFailure);
+                    outcome = new ItemOutcome(translated.itemStatus(), List.of(translated.message()));
+                }
+
+                if (outcome == null) {
+                    outcome = new ItemOutcome(
+                            BulkItemStatus.INVALID,
+                            List.of(new ResourceCommandMessage(
+                                    ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
+                                    "BULK_TARGET_INVALID",
+                                    "Target execution produced no outcome.",
+                                    null,
+                                    Map.of()))
+                    );
+                }
+
+                executionStore.recordItemResult(
+                        execution.executionId(),
+                        new StoredBulkExecutionItem(
+                                execution.executionId(),
+                                item.ordinal(),
+                                item.targetWireId(),
+                                item.targetWireIdType(),
+                                outcome.status(),
+                                item.facts(),
+                                outcome.diagnostics(),
+                                Instant.now()
+                        )
                 );
-            }
 
-            executionStore.recordItemResult(
-                    execution.executionId(),
-                    new StoredBulkExecutionItem(
-                            execution.executionId(),
-                            item.ordinal(),
-                            item.targetWireId(),
-                            item.targetWireIdType(),
-                            outcome.status(),
-                            item.facts(),
-                            outcome.diagnostics(),
-                            Instant.now()
-                    )
-            );
-
-            switch (outcome.status()) {
-                case CONFIRMED -> confirmed++;
-                case UNCHANGED -> unchanged++;
-                case DENIED -> denied++;
-                case INVALID -> invalid++;
-                case CONFLICT -> conflict++;
-                case NOT_PROCESSED -> notProcessed++;
-                case UNKNOWN -> unknown++;
+                switch (outcome.status()) {
+                    case CONFIRMED -> confirmed++;
+                    case UNCHANGED -> unchanged++;
+                    case DENIED -> denied++;
+                    case INVALID -> invalid++;
+                    case CONFLICT -> conflict++;
+                    case NOT_PROCESSED -> notProcessed++;
+                    case UNKNOWN -> unknown++;
+                }
             }
+        } catch (Throwable unexpected) {
+            persistPartialReconciliation(
+                    execution, items.size(), confirmed, unchanged, denied, invalid, conflict, notProcessed, unknown);
+            throw unexpected;
+        }
+
+        if (leaseLost) {
+            return executionStore.findExecution(execution.tenantScope(), execution.resourceKey(), execution.executionId())
+                    .map(StoredBulkExecution::toPublicExecution)
+                    .orElseThrow(() -> BulkExecutionException.conflict(
+                            "BULK_LEASE_LOST", "Bulk execution lost active ownership lease."));
         }
 
         BulkExecutionTotals totals = new BulkExecutionTotals(
@@ -254,6 +287,13 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 updatedAt,
                 terminalAt
         );
+        var persistedAfterUpdate = executionStore.findExecution(
+                execution.tenantScope(), execution.resourceKey(), execution.executionId());
+        if (persistedAfterUpdate.isPresent()
+                && persistedAfterUpdate.get().status() == BulkExecutionStatus.RECONCILIATION_REQUIRED
+                && effectiveStatus != BulkExecutionStatus.RECONCILIATION_REQUIRED) {
+            return persistedAfterUpdate.get().toPublicExecution();
+        }
         return new BulkExecution(
                 execution.executionId().toString(),
                 execution.proposalId().toString(),
@@ -268,6 +308,47 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 totals,
                 execDiagnostics
         );
+    }
+
+    private void persistPartialReconciliation(
+            StoredBulkExecution execution,
+            int targetCount,
+            long confirmed,
+            long unchanged,
+            long denied,
+            long invalid,
+            long conflict,
+            long notProcessed,
+            long unknown
+    ) {
+        try {
+            long processed = confirmed + unchanged + denied + invalid + conflict + notProcessed + unknown;
+            long pending = Math.max(0L, targetCount - processed);
+            BulkExecutionTotals partialTotals = new BulkExecutionTotals(
+                    targetCount, pending, confirmed, unchanged, denied, invalid, conflict, notProcessed, unknown);
+            Instant updatedAt = Instant.now();
+            if (updatedAt.isBefore(execution.createdAt())) {
+                updatedAt = execution.createdAt();
+            }
+            executionStore.updateExecution(
+                    execution.executionId(),
+                    BulkExecutionStatus.RECONCILIATION_REQUIRED,
+                    partialTotals,
+                    List.of(new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
+                            "BULK_EXECUTION_INTERRUPTED",
+                            "Bulk execution failed unexpectedly; reconciliation required.",
+                            null,
+                            Map.of()
+                    )),
+                    execution.batchJobExecutionId(),
+                    null,
+                    updatedAt,
+                    null
+            );
+        } catch (RuntimeException ignored) {
+            // Preserve original exception when recovery update fails.
+        }
     }
 
     private <ID, F> BulkExecution executeAtomic(
@@ -321,12 +402,22 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                         Map<Integer, BulkItemStatus> outcomes = Objects.requireNonNullElse(
                                 atomicHandler.executeAtomic(context, inputs), Map.of());
                         Map<Integer, ItemOutcome> perOrdinal = new LinkedHashMap<>();
-                        for (StoredBulkProposalItem item : items) {
+                        for (int i = 0; i < items.size(); i++) {
+                            StoredBulkProposalItem item = items.get(i);
                             BulkItemStatus itemStatus = outcomes.getOrDefault(item.ordinal(), BulkItemStatus.CONFIRMED);
                             if (itemStatus != BulkItemStatus.CONFIRMED && itemStatus != BulkItemStatus.UNCHANGED) {
-                                throw BulkExecutionException.invalid(
-                                        "BULK_ATOMIC_ITEM_FAILED",
-                                        "Atomic bulk handler returned non-success status " + itemStatus);
+                                status.setRollbackOnly();
+                                return AtomicBatchResult.rolledBackAt(
+                                        items,
+                                        i,
+                                        itemStatus,
+                                        List.of(new ResourceCommandMessage(
+                                                ResourceCommandErrorCategory.VALIDATION,
+                                                "BULK_ATOMIC_ITEM_FAILED",
+                                                "Atomic bulk handler returned non-success status " + itemStatus,
+                                                null,
+                                                Map.of()))
+                                );
                             }
                             perOrdinal.put(item.ordinal(), new ItemOutcome(itemStatus, List.of()));
                         }
@@ -355,27 +446,26 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 } catch (Throwable failure) {
                     status.setRollbackOnly();
                     var translated = diagnosticTranslator.translate(context, failure);
-                    return AtomicBatchResult.rolledBackAt(
-                            items, 0, translated.itemStatus(), List.of(translated.message()));
+                    return AtomicBatchResult.rolledBackBatch(
+                            items, translated.itemStatus(), translated.message());
                 }
             });
         } catch (Throwable commitOrTxFailure) {
             var translated = diagnosticTranslator.translate(context, commitOrTxFailure);
-            batchResult = AtomicBatchResult.rolledBackAt(
-                    items, 0, translated.itemStatus(), List.of(translated.message()));
+            batchResult = AtomicBatchResult.rolledBackBatch(
+                    items, translated.itemStatus(), translated.message());
         }
 
         if (batchResult == null) {
-            batchResult = AtomicBatchResult.rolledBackAt(
+            batchResult = AtomicBatchResult.rolledBackBatch(
                     items,
-                    0,
                     BulkItemStatus.INVALID,
-                    List.of(new ResourceCommandMessage(
+                    new ResourceCommandMessage(
                             ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
                             "BULK_ATOMIC_FAILED",
                             "Atomic transaction aborted unexpectedly.",
                             null,
-                            Map.of()))
+                            Map.of())
             );
         }
 
@@ -429,7 +519,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             effectiveStatus = totals.failures() > 0
                     ? BulkExecutionStatus.COMPLETED_WITH_ERRORS
                     : BulkExecutionStatus.COMPLETED;
-            execDiagnostics = List.of();
+            execDiagnostics = batchResult.executionDiagnostics();
         }
 
         executionStore.appendItemResults(execution.executionId(), resultRows);
@@ -449,6 +539,13 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 updatedAt,
                 terminalAt
         );
+        var persistedAfterUpdate = executionStore.findExecution(
+                execution.tenantScope(), execution.resourceKey(), execution.executionId());
+        if (persistedAfterUpdate.isPresent()
+                && persistedAfterUpdate.get().status() == BulkExecutionStatus.RECONCILIATION_REQUIRED
+                && effectiveStatus != BulkExecutionStatus.RECONCILIATION_REQUIRED) {
+            return persistedAfterUpdate.get().toPublicExecution();
+        }
         return new BulkExecution(
                 execution.executionId().toString(),
                 execution.proposalId().toString(),
@@ -518,9 +615,12 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
 
     private record ItemOutcome(BulkItemStatus status, List<ResourceCommandMessage> diagnostics) {}
 
-    private record AtomicBatchResult(Map<Integer, ItemOutcome> outcomes) {
+    private record AtomicBatchResult(
+            Map<Integer, ItemOutcome> outcomes,
+            List<ResourceCommandMessage> executionDiagnostics
+    ) {
         static AtomicBatchResult committed(Map<Integer, ItemOutcome> outcomes) {
-            return new AtomicBatchResult(outcomes);
+            return new AtomicBatchResult(outcomes, List.of());
         }
 
         static AtomicBatchResult rolledBackAt(
@@ -559,7 +659,37 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     map.put(item.ordinal(), new ItemOutcome(BulkItemStatus.NOT_PROCESSED, List.of(rollbackMsg)));
                 }
             }
-            return new AtomicBatchResult(map);
+            return new AtomicBatchResult(map, List.of());
+        }
+
+        static AtomicBatchResult rolledBackBatch(
+                List<StoredBulkProposalItem> items,
+                BulkItemStatus failureStatus,
+                ResourceCommandMessage failureMessage
+        ) {
+            ResourceCommandMessage safeFailure = failureMessage != null
+                    ? failureMessage
+                    : new ResourceCommandMessage(
+                    ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
+                    "BULK_ATOMIC_FAILED",
+                    "Atomic transaction aborted unexpectedly.",
+                    null,
+                    Map.of());
+            boolean unknown = failureStatus == BulkItemStatus.UNKNOWN;
+            BulkItemStatus perItemStatus = unknown ? BulkItemStatus.UNKNOWN : BulkItemStatus.NOT_PROCESSED;
+            ResourceCommandMessage perItemMessage = unknown
+                    ? safeFailure
+                    : new ResourceCommandMessage(
+                    ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
+                    "BULK_ATOMIC_ROLLED_BACK",
+                    "Transaction rolled back because the atomic batch failed.",
+                    null,
+                    Map.of());
+            Map<Integer, ItemOutcome> map = new LinkedHashMap<>();
+            for (StoredBulkProposalItem item : items) {
+                map.put(item.ordinal(), new ItemOutcome(perItemStatus, List.of(perItemMessage)));
+            }
+            return new AtomicBatchResult(map, List.of(safeFailure));
         }
     }
 }

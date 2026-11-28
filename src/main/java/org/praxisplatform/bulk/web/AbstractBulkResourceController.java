@@ -23,6 +23,7 @@ import org.praxisplatform.uischema.controller.base.AbstractResourceController;
 import org.praxisplatform.uischema.dto.CursorPage;
 import org.praxisplatform.uischema.filter.dto.GenericFilterDTO;
 import org.praxisplatform.uischema.openapi.CanonicalOperationResolver;
+import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
 import org.praxisplatform.uischema.rest.response.RestApiResponse;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
@@ -49,6 +50,9 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     private CanonicalOperationResolver bulkOperations;
 
     @Autowired(required = false)
+    private OpenApiDocumentService bulkOpenApiDocuments;
+
+    @Autowired(required = false)
     private ActionDefinitionRegistry bulkActions;
 
     @Autowired(required = false)
@@ -64,7 +68,8 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
             @RequestBody BulkUniformEvaluationRequest<?, F> request
     ) {
         return toResponse(BulkControllerSupport.evaluateUniform(
-                this, bulkOperationEngine, bulkOperations, bulkTenantScopeResolver, bulkProperties, request));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
+                bulkTenantScopeResolver, bulkProperties, request));
     }
 
     @PostMapping("/bulk/update")
@@ -77,11 +82,11 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Confirm a retained uniform bulk proposal")
     public ResponseEntity<RestApiResponse<BulkExecution>> confirmBulkUpdate(
             @RequestBody BulkConfirmationRequest request,
-            @RequestHeader("Idempotency-Key") String idempotencyKey
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey
     ) {
         return toResponse(BulkControllerSupport.confirmUniform(
-                this, bulkOperationEngine, bulkOperations, bulkTenantScopeResolver, bulkProperties,
-                request, idempotencyKey));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
+                bulkTenantScopeResolver, bulkProperties, request, idempotencyKey));
     }
 
     @PostMapping("/bulk/update-items/evaluation")
@@ -91,7 +96,8 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
             @RequestBody BulkItemEvaluationRequest<?> request
     ) {
         return toResponse(BulkControllerSupport.evaluateItems(
-                this, bulkOperationEngine, bulkOperations, bulkTenantScopeResolver, bulkProperties, request));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
+                bulkTenantScopeResolver, bulkProperties, request));
     }
 
     @PostMapping("/bulk/update-items")
@@ -104,11 +110,11 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Confirm a retained per-item bulk proposal")
     public ResponseEntity<RestApiResponse<BulkExecution>> confirmBulkUpdateItems(
             @RequestBody BulkConfirmationRequest request,
-            @RequestHeader("Idempotency-Key") String idempotencyKey
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey
     ) {
         return toResponse(BulkControllerSupport.confirmItems(
-                this, bulkOperationEngine, bulkOperations, bulkTenantScopeResolver, bulkProperties,
-                request, idempotencyKey));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
+                bulkTenantScopeResolver, bulkProperties, request, idempotencyKey));
     }
 
     @GetMapping("/bulk/proposals/{proposalId}")
@@ -116,7 +122,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Read an authorized public bulk proposal")
     public ResponseEntity<RestApiResponse<BulkProposal>> bulkProposal(@PathVariable UUID proposalId) {
         return toResponse(BulkControllerSupport.getProposal(
-                this, bulkOperationEngine, bulkOperations, proposalId));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, proposalId));
     }
 
     @GetMapping("/bulk/proposals/{proposalId}/results")
@@ -124,11 +130,12 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Read authorized bulk evaluation results")
     public ResponseEntity<RestApiResponse<CursorPage<BulkProposalItemResult<Object>>>> bulkProposalResults(
             @PathVariable UUID proposalId,
-            @RequestParam(defaultValue = "50") int size,
+            @RequestParam(required = false) Integer size,
             @RequestParam(required = false) String after
     ) {
         return toResponse(BulkControllerSupport.getProposalResults(
-                this, bulkOperationEngine, bulkOperations, proposalId, size, after));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
+                proposalId, size == null ? 0 : size, after));
     }
 
     @GetMapping("/bulk/executions/{executionId}")
@@ -136,7 +143,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Read an authorized bulk execution")
     public ResponseEntity<RestApiResponse<BulkExecution>> bulkExecution(@PathVariable UUID executionId) {
         return toResponse(BulkControllerSupport.getExecution(
-                this, bulkOperationEngine, bulkOperations, executionId));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, executionId));
     }
 
     @GetMapping("/bulk/executions/{executionId}/results")
@@ -144,11 +151,12 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Read authorized durable item receipts")
     public ResponseEntity<RestApiResponse<CursorPage<BulkItemResult<Object>>>> bulkExecutionResults(
             @PathVariable UUID executionId,
-            @RequestParam(defaultValue = "50") int size,
+            @RequestParam(required = false) Integer size,
             @RequestParam(required = false) String after
     ) {
         return toResponse(BulkControllerSupport.getExecutionResults(
-                this, bulkOperationEngine, bulkOperations, executionId, size, after));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
+                executionId, size == null ? 0 : size, after));
     }
 
     @PostMapping("/bulk/executions/{executionId}/cancel")
@@ -156,7 +164,7 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
     @Operation(summary = "Request cancellation of a bulk execution")
     public ResponseEntity<RestApiResponse<BulkExecution>> cancelBulkExecution(@PathVariable UUID executionId) {
         return toResponse(BulkControllerSupport.cancelExecution(
-                this, bulkOperationEngine, bulkOperations, executionId));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, executionId));
     }
 
     protected final <P> ResponseEntity<RestApiResponse<BulkProposal>> evaluateBulkDomainCommand(
@@ -164,8 +172,8 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
             BulkCommandEvaluationRequest<P, ?, F> request
     ) {
         return toResponse(BulkControllerSupport.evaluateDomainCommand(
-                this, bulkOperationEngine, bulkOperations, bulkActions, bulkTenantScopeResolver,
-                bulkProperties, actionId, request));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, bulkActions,
+                bulkTenantScopeResolver, bulkProperties, actionId, request));
     }
 
     protected final ResponseEntity<RestApiResponse<BulkExecution>> confirmBulkDomainCommand(
@@ -174,8 +182,8 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
             String idempotencyKey
     ) {
         return toResponse(BulkControllerSupport.confirmDomainCommand(
-                this, bulkOperationEngine, bulkOperations, bulkActions, bulkTenantScopeResolver,
-                bulkProperties, actionId, request, idempotencyKey));
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, bulkActions,
+                bulkTenantScopeResolver, bulkProperties, actionId, request, idempotencyKey));
     }
 
     private <T> ResponseEntity<RestApiResponse<T>> toResponse(BulkControllerSupport.PayloadAndLinks<T> data) {

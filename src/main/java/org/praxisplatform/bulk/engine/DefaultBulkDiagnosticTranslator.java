@@ -1,8 +1,12 @@
 package org.praxisplatform.bulk.engine;
 
 import jakarta.validation.ConstraintViolationException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkOperationContext;
 import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
@@ -14,6 +18,7 @@ import org.praxisplatform.uischema.command.ResourceCommandMessage;
 import org.praxisplatform.uischema.concurrency.ResourceVersionPreconditionException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.TransactionTimedOutException;
@@ -31,6 +36,16 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
             loadOptionalClass("jakarta.persistence.OptimisticLockException");
     private static final Class<?> JPA_ENTITY_NOT_FOUND =
             loadOptionalClass("jakarta.persistence.EntityNotFoundException");
+    private static final Class<?> JPA_PESSIMISTIC_LOCK =
+            loadOptionalClass("jakarta.persistence.PessimisticLockException");
+    private static final Class<?> JPA_LOCK_TIMEOUT =
+            loadOptionalClass("jakarta.persistence.LockTimeoutException");
+    private static final Class<?> HIBERNATE_CONSTRAINT_VIOLATION =
+            loadOptionalClass("org.hibernate.exception.ConstraintViolationException");
+    private static final Class<?> HIBERNATE_STALE_STATE =
+            loadOptionalClass("org.hibernate.StaleStateException");
+    private static final Class<?> HIBERNATE_PROPERTY_VALUE =
+            loadOptionalClass("org.hibernate.PropertyValueException");
 
     @Override
     public TranslatedFailure translate(BulkOperationContext context, Throwable error) {
@@ -51,7 +66,8 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
             );
         }
         if (isInstance(root, OptimisticLockingFailureException.class)
-                || isInstance(root, JPA_OPTIMISTIC_LOCK)) {
+                || isInstance(root, JPA_OPTIMISTIC_LOCK)
+                || isInstance(root, HIBERNATE_STALE_STATE)) {
             return new TranslatedFailure(
                     BulkItemStatus.CONFLICT,
                     new ResourceCommandMessage(
@@ -63,13 +79,29 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     )
             );
         }
-        if (root instanceof DataIntegrityViolationException) {
+        if (root instanceof DataIntegrityViolationException
+                || isInstance(root, HIBERNATE_CONSTRAINT_VIOLATION)
+                || isInstance(root, HIBERNATE_PROPERTY_VALUE)) {
             return new TranslatedFailure(
                     BulkItemStatus.CONFLICT,
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
                             "BULK_DATA_INTEGRITY_CONFLICT",
                             "Operation conflicts with database integrity constraints.",
+                            null,
+                            Map.of()
+                    )
+            );
+        }
+        if (root instanceof PessimisticLockingFailureException
+                || isInstance(root, JPA_PESSIMISTIC_LOCK)
+                || isInstance(root, JPA_LOCK_TIMEOUT)) {
+            return new TranslatedFailure(
+                    BulkItemStatus.CONFLICT,
+                    new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
+                            "BULK_LOCK_CONFLICT",
+                            "Target resource is locked concurrently.",
                             null,
                             Map.of()
                     )
@@ -120,7 +152,19 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
         if (root instanceof ResponseStatusException statusEx) {
             return translateResponseStatus(statusEx);
         }
-        if (root instanceof ConstraintViolationException || root instanceof IllegalArgumentException) {
+        if (root instanceof ConstraintViolationException cve) {
+            return new TranslatedFailure(
+                    BulkItemStatus.INVALID,
+                    new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.VALIDATION,
+                            "BULK_TARGET_INVALID",
+                            formatConstraintViolations(cve),
+                            null,
+                            Map.of()
+                    )
+            );
+        }
+        if (root instanceof IllegalArgumentException) {
             return new TranslatedFailure(
                     BulkItemStatus.INVALID,
                     new ResourceCommandMessage(
@@ -262,25 +306,54 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
     }
 
     private static Throwable unwrap(Throwable error) {
-        Throwable current = Objects.requireNonNull(error, "error");
-        while (current.getCause() != null && current.getCause() != current) {
-            if (current instanceof ResourceVersionPreconditionException
-                    || current instanceof PraxisRuleViolationException
-                    || current instanceof BulkExecutionException
-                    || current instanceof ResponseStatusException
-                    || current instanceof ConstraintViolationException
-                    || current instanceof DataIntegrityViolationException
-                    || current instanceof TransactionTimedOutException
-                    || current instanceof QueryTimeoutException
-                    || isInstance(current, SECURITY_ACCESS_DENIED)
-                    || isInstance(current, OptimisticLockingFailureException.class)
-                    || isInstance(current, JPA_OPTIMISTIC_LOCK)
-                    || isInstance(current, JPA_ENTITY_NOT_FOUND)) {
+        Throwable original = Objects.requireNonNull(error, "error");
+        Throwable current = original;
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        while (current != null && visited.add(current)) {
+            if (isRecognizedCause(current)) {
                 return current;
             }
             current = current.getCause();
         }
-        return current;
+        return original;
+    }
+
+    private static boolean isRecognizedCause(Throwable ex) {
+        return ex instanceof ResourceVersionPreconditionException
+                || isInstance(ex, OptimisticLockingFailureException.class)
+                || isInstance(ex, JPA_OPTIMISTIC_LOCK)
+                || isInstance(ex, HIBERNATE_STALE_STATE)
+                || ex instanceof DataIntegrityViolationException
+                || isInstance(ex, HIBERNATE_CONSTRAINT_VIOLATION)
+                || isInstance(ex, HIBERNATE_PROPERTY_VALUE)
+                || ex instanceof PessimisticLockingFailureException
+                || isInstance(ex, JPA_PESSIMISTIC_LOCK)
+                || isInstance(ex, JPA_LOCK_TIMEOUT)
+                || ex instanceof TransactionTimedOutException
+                || ex instanceof QueryTimeoutException
+                || isInstance(ex, SECURITY_ACCESS_DENIED)
+                || ex instanceof BulkExecutionException
+                || ex instanceof PraxisRuleViolationException
+                || isInstance(ex, JPA_ENTITY_NOT_FOUND)
+                || ex instanceof ResponseStatusException
+                || ex instanceof ConstraintViolationException;
+    }
+
+    private static String formatConstraintViolations(ConstraintViolationException ex) {
+        if (ex.getConstraintViolations() == null || ex.getConstraintViolations().isEmpty()) {
+            return "Invalid bulk target input.";
+        }
+        String joined = ex.getConstraintViolations().stream()
+                .map(v -> {
+                    String path = v.getPropertyPath() == null ? "" : v.getPropertyPath().toString();
+                    String msg = nonBlank(v.getMessage(), "invalid value");
+                    return path.isBlank() ? msg : path + ": " + msg;
+                })
+                .distinct()
+                .sorted()
+                .limit(3)
+                .collect(Collectors.joining("; "));
+        return joined.isBlank() ? "Invalid bulk target input." : joined;
     }
 
     private static boolean isInstance(Throwable ex, Class<?> type) {

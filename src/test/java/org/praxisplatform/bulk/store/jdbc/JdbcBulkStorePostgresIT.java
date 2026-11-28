@@ -151,6 +151,13 @@ class JdbcBulkStorePostgresIT {
         assertThat(conflict).isInstanceOf(IdempotencyKeyConflict.class);
         assertThat(store.findProposal("tenant-a", "hr.items", conflictProposal).orElseThrow().consumedAt()).isNull();
 
+        // 3b. Different actor in same tenant CAN reuse the same Idempotency-Key independently.
+        UUID bobProposal = saveProposal(t0, "bob");
+        ConfirmReservation bobReserved = store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", bobProposal, "pg-same-key",
+                "bob", "corr-bob", "pod-bob", t0.plusSeconds(300), 10, 50, t0.plusSeconds(2));
+        assertThat(bobReserved).isInstanceOf(Reserved.class);
+
         // 4. Quota limit rejects without burning proposal.
         ConfirmReservation quotaReject = store.reserveConfirmation(
                 "tenant-a", "hr.items", "hr.items.bulk.update", conflictProposal, "pg-quota",
@@ -158,9 +165,11 @@ class JdbcBulkStorePostgresIT {
         assertThat(quotaReject).isInstanceOf(ConcurrencyLimitExceeded.class);
         assertThat(store.findProposal("tenant-a", "hr.items", conflictProposal).orElseThrow().consumedAt()).isNull();
 
-        // 5. Incremental receipts, keyset pagination, proposal cascade purge, and lease reconciliation.
+        // 5. Incremental receipts, keyset pagination, lease renewal, proposal cascade purge, and lease reconciliation.
         UUID winnerExecId = ((Reserved) sameKeyResults.stream()
                 .filter(Reserved.class::isInstance).findFirst().orElseThrow()).execution().executionId();
+        UUID bobExecId = ((Reserved) bobReserved).execution().executionId();
+        assertThat(store.renewLease(bobExecId, "pod-bob", t0.plusSeconds(360), t0.plusSeconds(4))).isTrue();
         store.recordItemResult(winnerExecId, new StoredBulkExecutionItem(
                 winnerExecId, 0, "101", WireIdType.INTEGER, BulkItemStatus.CONFIRMED,
                 mapper.createObjectNode().put("orgao", 4), List.of(), t0.plusSeconds(4)));
@@ -184,19 +193,37 @@ class JdbcBulkStorePostgresIT {
         );
 
         int purgedProposals = store.purgeExpiredProposals(t0.plusSeconds(1), t0.plusSeconds(10), 100);
-        assertThat(purgedProposals).isGreaterThanOrEqualTo(2);
+        assertThat(purgedProposals).isGreaterThanOrEqualTo(3);
         assertThat(store.findExecution("tenant-a", "hr.items", winnerExecId)).isPresent();
         assertThat(store.findExecutionItems("tenant-a", "hr.items", winnerExecId, 10, null).content()).hasSize(2);
 
         int reconciled = store.reconcileExpiredLeases(t0.plusSeconds(400), t0.plusSeconds(400), 50);
-        assertThat(reconciled).isEqualTo(1);
+        assertThat(reconciled).isEqualTo(2);
         UUID distinctExecId = ((Reserved) distinctResults.stream()
                 .filter(Reserved.class::isInstance).findFirst().orElseThrow()).execution().executionId();
         StoredBulkExecution leasedOut = store.findExecution("tenant-a", "hr.items", distinctExecId).orElseThrow();
         assertThat(leasedOut.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+        // Guard prevents late worker from overwriting RECONCILIATION_REQUIRED
+        assertThat(store.renewLease(bobExecId, "pod-bob", t0.plusSeconds(500), t0.plusSeconds(410))).isFalse();
+        store.updateExecution(
+                bobExecId,
+                BulkExecutionStatus.COMPLETED,
+                new BulkExecutionTotals(2, 0, 2, 0, 0, 0, 0, 0, 0),
+                List.of(),
+                null,
+                null,
+                t0.plusSeconds(420),
+                t0.plusSeconds(420)
+        );
+        assertThat(store.findExecution("tenant-a", "hr.items", bobExecId).orElseThrow().status())
+                .isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
     }
 
     private UUID saveProposal(Instant now) {
+        return saveProposal(now, "alice");
+    }
+
+    private UUID saveProposal(Instant now, String actor) {
         UUID proposalId = UUID.randomUUID();
         store.saveProposal(
                 new StoredBulkProposal(
@@ -209,7 +236,7 @@ class JdbcBulkStorePostgresIT {
                         BulkExecutionMode.SYNC,
                         ActionCollectionAtomicity.PER_ITEM,
                         BulkProposalStatus.READY,
-                        "alice",
+                        actor,
                         null,
                         2,
                         new BulkProposalTotals(2, 2, 2, 0),

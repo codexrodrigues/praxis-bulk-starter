@@ -487,6 +487,72 @@ class AbstractBulkResourceControllerWebTest {
                 .andExpect(jsonPath("$.data.status").value("COPY_OF_1"));
     }
 
+    @Test
+    void pageSizeFallbackMaxTargetsOverrideMissingIdempotencyKeyAndCorrelationTruncation() throws Exception {
+        // 1. default-page-size is used when client omits ?size
+        int originalPageSize = fixture.properties.getDefaultPageSize();
+        int originalMaxTargets = fixture.properties.getDefaultMaxTargets();
+        try {
+            fixture.properties.setDefaultPageSize(1);
+            String evalBody = """
+                    {
+                      "executionMode": "SYNC",
+                      "selection": {
+                        "mode": "EXPLICIT",
+                        "targets": [
+                          { "id": "1", "expectedVersion": "v1" },
+                          { "id": "2", "expectedVersion": "v1" }
+                        ]
+                      },
+                      "changes": [
+                        { "field": "status", "operator": "SET", "value": "APPROVED" }
+                      ]
+                    }
+                    """;
+
+            // Per-operation maxTargets override (5) beats lower global defaultMaxTargets (1) over HTTP
+            fixture.properties.setDefaultMaxTargets(1);
+            var override = new PraxisBulkProperties.OperationOverride();
+            override.setMaxTargets(5);
+            fixture.properties.getOperations().put("hr.items.bulk.update", override);
+
+            MvcResult evalRes = mockMvc.perform(post("/api/items/bulk/update/evaluation")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(evalBody))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("READY"))
+                    .andExpect(jsonPath("$.data.totals.targetCount").value(2))
+                    .andReturn();
+            String proposalId = mapper.readTree(evalRes.getResponse().getContentAsString())
+                    .path("data").path("proposalId").asText();
+
+            mockMvc.perform(get("/api/items/bulk/proposals/{id}/results", proposalId))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.content", hasSize(1)))
+                    .andExpect(jsonPath("$.data.size").value(1))
+                    .andExpect(jsonPath("$._links.next.href").exists());
+
+            // 2. Missing Idempotency-Key header returns canonical 400 BULK_IDEMPOTENCY_KEY_REQUIRED
+            String tooLongCorr = "corr-" + "a".repeat(200);
+            MvcResult missingKeyRes = mockMvc.perform(post("/api/items/bulk/update")
+                            .header("X-Correlation-ID", tooLongCorr)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"proposalId\":\"" + proposalId + "\"}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errors[0].code").value("BULK_IDEMPOTENCY_KEY_REQUIRED"))
+                    .andReturn();
+            String echoedCorr = missingKeyRes.getResponse().getHeader("X-Correlation-ID");
+            assertThat(echoedCorr).hasSize(128).isEqualTo(tooLongCorr.substring(0, 128));
+            assertThat(mapper.readTree(missingKeyRes.getResponse().getContentAsString())
+                    .path("errors").get(0).path("correlationId").asText())
+                    .isEqualTo(echoedCorr);
+        } finally {
+            fixture.properties.setDefaultPageSize(originalPageSize);
+            fixture.properties.setDefaultMaxTargets(originalMaxTargets);
+            fixture.properties.getOperations().remove("hr.items.bulk.update");
+        }
+    }
+
     @Configuration
     @EnableWebMvc
     static class TestMvcConfig implements WebMvcConfigurer {

@@ -47,10 +47,16 @@ public class BulkExceptionHandler {
         String correlationId = null;
         if (request instanceof ServletWebRequest servletRequest) {
             HttpServletRequest http = servletRequest.getRequest();
-            problem.setInstance(URI.create(http.getRequestURI()));
-            String header = http.getHeader("X-Correlation-ID");
-            if (header != null && !header.isBlank()) {
-                correlationId = header.trim();
+            String requestUri = http.getRequestURI();
+            if (requestUri != null && !requestUri.isBlank()) {
+                try {
+                    problem.setInstance(URI.create(requestUri));
+                } catch (IllegalArgumentException ignored) {
+                    // Omit malformed request URI from problem detail instance.
+                }
+            }
+            correlationId = sanitizeCorrelationId(http.getHeader("X-Correlation-ID"));
+            if (correlationId != null) {
                 problem.setProperty("correlationId", correlationId);
             }
         }
@@ -60,6 +66,24 @@ public class BulkExceptionHandler {
             builder = builder.header("X-Correlation-ID", correlationId);
         }
         return builder.body(RestApiResponse.failure(message, List.of(problem)));
+    }
+
+    private static String sanitizeCorrelationId(String header) {
+        if (header == null || header.isBlank()) {
+            return null;
+        }
+        StringBuilder filtered = new StringBuilder(Math.min(header.length(), 128));
+        for (int i = 0; i < header.length(); i++) {
+            char c = header.charAt(i);
+            if (!Character.isISOControl(c)) {
+                filtered.append(c);
+            }
+        }
+        String trimmed = filtered.toString().trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        return trimmed.length() > 128 ? trimmed.substring(0, 128) : trimmed;
     }
 
     private static ErrorCategory mapCategory(HttpStatus status) {

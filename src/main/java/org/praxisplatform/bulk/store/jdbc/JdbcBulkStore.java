@@ -223,7 +223,9 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             String selectIds = "SELECT proposal_id FROM " + proposalTable
                     + " WHERE (consumed_at IS NULL AND expires_at < :unconsumedCutoff)"
                     + " OR (consumed_at IS NOT NULL AND consumed_at < :consumedCutoff) "
-                    + dialect.limitOffsetZeroClause("limit");
+                    + "ORDER BY proposal_id ASC "
+                    + dialect.limitOffsetZeroClause("limit")
+                    + skipLockedSuffix();
             List<String> ids = jdbc.queryForList(
                     selectIds,
                     new MapSqlParameterSource()
@@ -275,7 +277,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             ));
         } catch (DataIntegrityViolationException race) {
             // Re-resolve cleanly in a fresh transaction so PostgreSQL aborted-tx errors never leak.
-            return resolveAfterRaceConflict(tenantScope, resourceKey, operationId, proposalId, idempotencyKey, now);
+            return resolveAfterRaceConflict(
+                    tenantScope, resourceKey, actor, operationId, proposalId, idempotencyKey, now);
         }
     }
 
@@ -293,7 +296,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             int maxConcurrentGlobal,
             Instant now
     ) {
-        Optional<StoredBulkExecution> existingByKey = findByIdempotencyKey(tenantScope, operationId, idempotencyKey);
+        Optional<StoredBulkExecution> existingByKey =
+                findByIdempotencyKey(tenantScope, actor, operationId, idempotencyKey);
         if (existingByKey.isPresent()) {
             StoredBulkExecution existing = existingByKey.get();
             if (existing.proposalId().equals(proposalId)) {
@@ -320,7 +324,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
         }
         StoredBulkProposal proposal = matchedProposals.getFirst();
         if (proposal.consumedAt() != null) {
-            return resolveConsumedOrReplay(tenantScope, operationId, proposalId, idempotencyKey, proposal.consumedAt());
+            return resolveConsumedOrReplay(
+                    tenantScope, actor, operationId, proposalId, idempotencyKey, proposal.consumedAt());
         }
         if (proposal.status() != BulkProposalStatus.READY) {
             return new ConfirmReservation.ProposalBlocked();
@@ -349,7 +354,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                         .addValue("proposalId", proposalId.toString())
         );
         if (consumed == 0) {
-            return resolveConsumedOrReplay(tenantScope, operationId, proposalId, idempotencyKey, now);
+            return resolveConsumedOrReplay(tenantScope, actor, operationId, proposalId, idempotencyKey, now);
         }
 
         UUID executionId = UUID.randomUUID();
@@ -421,13 +426,15 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
     private ConfirmReservation resolveAfterRaceConflict(
             String tenantScope,
             String resourceKey,
+            String actor,
             String operationId,
             UUID proposalId,
             String idempotencyKey,
             Instant now
     ) {
         return txTemplate.execute(status -> {
-            Optional<StoredBulkExecution> existingByKey = findByIdempotencyKey(tenantScope, operationId, idempotencyKey);
+            Optional<StoredBulkExecution> existingByKey =
+                    findByIdempotencyKey(tenantScope, actor, operationId, idempotencyKey);
             if (existingByKey.isPresent()) {
                 StoredBulkExecution existing = existingByKey.get();
                 return existing.proposalId().equals(proposalId)
@@ -445,12 +452,14 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
 
     private ConfirmReservation resolveConsumedOrReplay(
             String tenantScope,
+            String actor,
             String operationId,
             UUID proposalId,
             String idempotencyKey,
             Instant consumedAt
     ) {
-        Optional<StoredBulkExecution> existingByKey = findByIdempotencyKey(tenantScope, operationId, idempotencyKey);
+        Optional<StoredBulkExecution> existingByKey =
+                findByIdempotencyKey(tenantScope, actor, operationId, idempotencyKey);
         if (existingByKey.isPresent()) {
             StoredBulkExecution existing = existingByKey.get();
             return existing.proposalId().equals(proposalId)
@@ -462,16 +471,18 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
 
     private Optional<StoredBulkExecution> findByIdempotencyKey(
             String tenantScope,
+            String actor,
             String operationId,
             String idempotencyKey
     ) {
         String sql = "SELECT * FROM " + executionTable
-                + " WHERE tenant_scope = :tenantScope AND operation_id = :operationId "
+                + " WHERE tenant_scope = :tenantScope AND actor = :actor AND operation_id = :operationId "
                 + "AND idempotency_key = :idempotencyKey";
         List<StoredBulkExecution> rows = jdbc.query(
                 sql,
                 new MapSqlParameterSource()
                         .addValue("tenantScope", tenantScope)
+                        .addValue("actor", actor)
                         .addValue("operationId", operationId)
                         .addValue("idempotencyKey", idempotencyKey),
                 (rs, rowNum) -> mapExecution(rs)
@@ -543,7 +554,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                     + "status = :status, totals_json = :totalsJson, diagnostics_json = :diagnosticsJson, "
                     + "batch_job_execution_id = :batchJobExecutionId, lease_expires_at = :leaseExpiresAt, "
                     + "updated_at = :updatedAt, terminal_at = :terminalAt "
-                    + "WHERE execution_id = :executionId";
+                    + "WHERE execution_id = :executionId "
+                    + "AND status IN ('QUEUED', 'RUNNING', 'CANCEL_REQUESTED')";
             jdbc.update(
                     sql,
                     new MapSqlParameterSource()
@@ -634,12 +646,38 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
     }
 
     @Override
+    public boolean renewLease(
+            UUID executionId,
+            String ownerInstanceId,
+            Instant leaseExpiresAt,
+            Instant updatedAt
+    ) {
+        if (ownerInstanceId == null || ownerInstanceId.isBlank()) {
+            return false;
+        }
+        Integer updated = txTemplate.execute(status -> jdbc.update(
+                "UPDATE " + executionTable + " SET lease_expires_at = :leaseExpiresAt, updated_at = :updatedAt "
+                        + "WHERE execution_id = :executionId "
+                        + "AND owner_instance_id = :ownerInstanceId "
+                        + "AND status IN ('QUEUED', 'RUNNING', 'CANCEL_REQUESTED')",
+                new MapSqlParameterSource()
+                        .addValue("leaseExpiresAt", toOffsetDateTime(leaseExpiresAt), Types.TIMESTAMP_WITH_TIMEZONE)
+                        .addValue("updatedAt", toOffsetDateTime(updatedAt), Types.TIMESTAMP_WITH_TIMEZONE)
+                        .addValue("executionId", executionId.toString())
+                        .addValue("ownerInstanceId", ownerInstanceId)
+        ));
+        return updated != null && updated > 0;
+    }
+
+    @Override
     public int reconcileExpiredLeases(Instant leaseCutoff, Instant now, int limit) {
         Integer updated = txTemplate.execute(status -> {
             String selectIds = "SELECT execution_id FROM " + executionTable
                     + " WHERE status IN ('RUNNING', 'CANCEL_REQUESTED') "
                     + "AND lease_expires_at IS NOT NULL AND lease_expires_at < :leaseCutoff "
-                    + dialect.limitOffsetZeroClause("limit");
+                    + "ORDER BY execution_id ASC "
+                    + dialect.limitOffsetZeroClause("limit")
+                    + skipLockedSuffix();
             List<String> ids = jdbc.queryForList(
                     selectIds,
                     new MapSqlParameterSource()
@@ -675,7 +713,9 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
         Integer deleted = txTemplate.execute(status -> {
             String selectIds = "SELECT execution_id FROM " + executionTable
                     + " WHERE terminal_at IS NOT NULL AND terminal_at < :terminalCutoff "
-                    + dialect.limitOffsetZeroClause("limit");
+                    + "ORDER BY execution_id ASC "
+                    + dialect.limitOffsetZeroClause("limit")
+                    + skipLockedSuffix();
             List<String> ids = jdbc.queryForList(
                     selectIds,
                     new MapSqlParameterSource()
@@ -692,6 +732,11 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             );
         });
         return deleted == null ? 0 : deleted;
+    }
+
+    private String skipLockedSuffix() {
+        String clause = dialect.forUpdateSkipLockedClause();
+        return clause.isEmpty() ? "" : " " + clause;
     }
 
     private StoredBulkProposal mapProposal(ResultSet rs) throws SQLException {

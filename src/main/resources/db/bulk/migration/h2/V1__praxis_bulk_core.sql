@@ -95,7 +95,7 @@ CREATE TABLE praxis_bulk_execution (
 
     CONSTRAINT pk_praxis_bulk_execution PRIMARY KEY (execution_id),
     CONSTRAINT uq_praxis_bulk_execution_idempotency
-        UNIQUE (tenant_scope, operation_id, idempotency_key),
+        UNIQUE (tenant_scope, actor, operation_id, idempotency_key),
     CONSTRAINT uq_praxis_bulk_execution_proposal
         UNIQUE (proposal_id),
     CONSTRAINT chk_praxis_bulk_execution_mode
@@ -141,5 +141,7 @@ CREATE TABLE praxis_bulk_execution_item (
     CONSTRAINT fk_praxis_bulk_execution_item_execution
         FOREIGN KEY (execution_id) REFERENCES praxis_bulk_execution (execution_id) ON DELETE CASCADE,
     CONSTRAINT chk_praxis_bulk_execution_item_ordinal CHECK (ordinal >= 0),
-    CONSTRAINT chk_praxis_bulk_execution_item_wire_type CHECK (target_wire_id_type IN ('STRING', 'INTEGER'))
+    CONSTRAINT chk_praxis_bulk_execution_item_wire_type CHECK (target_wire_id_type IN ('STRING', 'INTEGER')),
+    CONSTRAINT chk_praxis_bulk_execution_item_status
+        CHECK (status IN ('CONFIRMED', 'UNCHANGED', 'DENIED', 'INVALID', 'CONFLICT', 'NOT_PROCESSED', 'UNKNOWN'))
 );

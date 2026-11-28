@@ -261,7 +261,48 @@ class JdbcBulkStoreH2Test {
         assertThat(publicExec.diagnostics()).extracting(d -> d.code()).containsExactly("BULK_LEASE_EXPIRED");
     }
 
+    @Test
+    void actorScopedIdempotencyLeaseRenewalAndUpdateGuardAfterExternalReconciliation() {
+        Instant t0 = Instant.parse("2026-10-01T14:00:00Z");
+        UUID propAlice = saveSampleProposalForActor(t0, "alice");
+        UUID propBob = saveSampleProposalForActor(t0, "bob");
+
+        // Same tenant/operation/Idempotency-Key across different actors does NOT collide
+        Reserved aliceRes = (Reserved) store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", propAlice, "shared-op-key",
+                "alice", null, "pod-1", t0.plusSeconds(60), 10, 50, t0);
+        ConfirmReservation bobRes = store.reserveConfirmation(
+                "tenant-a", "hr.items", "hr.items.bulk.update", propBob, "shared-op-key",
+                "bob", null, "pod-1", t0.plusSeconds(60), 10, 50, t0);
+        assertThat(bobRes).isInstanceOf(Reserved.class);
+
+        UUID execId = aliceRes.execution().executionId();
+        assertThat(store.renewLease(execId, "pod-1", t0.plusSeconds(180), t0.plusSeconds(10))).isTrue();
+        assertThat(store.renewLease(execId, "other-pod", t0.plusSeconds(240), t0.plusSeconds(20))).isFalse();
+
+        // External reconciliation moves execution to RECONCILIATION_REQUIRED; later worker calls cannot renew or overwrite!
+        assertThat(store.reconcileExpiredLeases(t0.plusSeconds(300), t0.plusSeconds(300), 10)).isEqualTo(2);
+        assertThat(store.renewLease(execId, "pod-1", t0.plusSeconds(400), t0.plusSeconds(310))).isFalse();
+
+        store.updateExecution(
+                execId,
+                BulkExecutionStatus.COMPLETED,
+                new BulkExecutionTotals(2, 0, 2, 0, 0, 0, 0, 0, 0),
+                List.of(),
+                null,
+                null,
+                t0.plusSeconds(320),
+                t0.plusSeconds(320)
+        );
+        StoredBulkExecution stillNeedsRecon = store.findExecution("tenant-a", "hr.items", execId).orElseThrow();
+        assertThat(stillNeedsRecon.status()).isEqualTo(BulkExecutionStatus.RECONCILIATION_REQUIRED);
+    }
+
     private UUID saveSampleProposal(Instant now) {
+        return saveSampleProposalForActor(now, "alice");
+    }
+
+    private UUID saveSampleProposalForActor(Instant now, String actor) {
         UUID proposalId = UUID.randomUUID();
         store.saveProposal(
                 new StoredBulkProposal(
@@ -274,7 +315,7 @@ class JdbcBulkStoreH2Test {
                         BulkExecutionMode.SYNC,
                         ActionCollectionAtomicity.PER_ITEM,
                         BulkProposalStatus.READY,
-                        "alice",
+                        actor,
                         null,
                         2,
                         new BulkProposalTotals(2, 2, 2, 0),

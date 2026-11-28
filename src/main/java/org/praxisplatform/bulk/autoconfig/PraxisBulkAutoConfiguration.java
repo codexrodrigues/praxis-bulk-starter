@@ -15,6 +15,7 @@ import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkOperationEngine;
 import org.praxisplatform.bulk.engine.BulkMaintenanceService;
 import org.praxisplatform.bulk.engine.BulkMetricsRecorder;
@@ -88,6 +89,8 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 @ConditionalOnProperty(prefix = "praxis.bulk", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class PraxisBulkAutoConfiguration {
 
+    private static final Logger log = LoggerFactory.getLogger(PraxisBulkAutoConfiguration.class);
+
     @Bean
     @ConditionalOnMissingBean
     public BulkTenantScopeResolver bulkTenantScopeResolver(PraxisBulkProperties properties) {
@@ -156,10 +159,10 @@ public class PraxisBulkAutoConfiguration {
         @ConditionalOnProperty(prefix = "praxis.bulk.flyway", name = "enabled", havingValue = "true")
         public BulkFlywayMigrationResult bulkFlywayInitializer(
                 ListableBeanFactory beanFactory,
+                BulkSqlDialect dialect,
                 PraxisBulkProperties properties
         ) {
             DataSource bulkDs = resolveBulkDataSource(beanFactory);
-            BulkSqlDialect dialect = BulkSqlDialect.detect(bulkDs, resolveEffectiveSchema(properties));
             String vendorDir = switch (dialect.vendor()) {
                 case H2 -> "h2";
                 case POSTGRESQL, GENERIC -> "postgresql";
@@ -198,6 +201,9 @@ public class PraxisBulkAutoConfiguration {
         ) {
             // Ensure optional Flyway initializer runs before store bean consumers touch tables.
             ignoredMigrationOrder.getIfAvailable();
+            if (dialect.vendor() == BulkSqlDialect.Vendor.POSTGRESQL && dialect.schema() == null) {
+                log.warn("praxis.bulk.schema is empty on PostgreSQL; set an explicit schema when using schema-per-tenant or dynamic search_path.");
+            }
             DataSource bulkDs = resolveBulkDataSource(beanFactory);
             NamedParameterJdbcTemplate bulkJdbc = beanFactory.containsBean("bulkNamedParameterJdbcTemplate")
                     ? beanFactory.getBean("bulkNamedParameterJdbcTemplate", NamedParameterJdbcTemplate.class)
@@ -335,6 +341,34 @@ public class PraxisBulkAutoConfiguration {
     private static DataSource resolveBulkDataSource(ListableBeanFactory beanFactory) {
         if (beanFactory.containsBean("bulkDataSource")) {
             return beanFactory.getBean("bulkDataSource", DataSource.class);
+        }
+        String[] names = beanFactory.getBeanNamesForType(DataSource.class, true, false);
+        if (beanFactory instanceof ConfigurableListableBeanFactory configurable) {
+            for (String name : names) {
+                if (configurable.containsBeanDefinition(name)
+                        && configurable.getBeanDefinition(name).isPrimary()
+                        && !"configDataSource".equals(name)) {
+                    return beanFactory.getBean(name, DataSource.class);
+                }
+            }
+        }
+        String fallback = null;
+        String configFallback = null;
+        for (String name : names) {
+            if ("dataSource".equals(name)) {
+                return beanFactory.getBean(name, DataSource.class);
+            }
+            if ("configDataSource".equals(name)) {
+                configFallback = name;
+            } else if (fallback == null) {
+                fallback = name;
+            }
+        }
+        if (fallback != null) {
+            return beanFactory.getBean(fallback, DataSource.class);
+        }
+        if (configFallback != null) {
+            return beanFactory.getBean(configFallback, DataSource.class);
         }
         return beanFactory.getBean(DataSource.class);
     }
@@ -483,15 +517,32 @@ public class PraxisBulkAutoConfiguration {
                 if (attrs instanceof ServletRequestAttributes servletAttrs) {
                     String realm = servletAttrs.getRequest().getHeader("X-Tenant-Realm");
                     if (StringUtils.hasText(realm)) {
-                        return realm.trim();
+                        return validateTenantScopeHeader(realm);
                     }
                     String tenant = servletAttrs.getRequest().getHeader("X-Tenant-ID");
                     if (StringUtils.hasText(tenant)) {
-                        return tenant.trim();
+                        return validateTenantScopeHeader(tenant);
                     }
                 }
             }
             return "default";
+        }
+
+        private static String validateTenantScopeHeader(String raw) {
+            StringBuilder cleaned = new StringBuilder(Math.min(raw.length(), 128));
+            for (int i = 0; i < raw.length(); i++) {
+                char c = raw.charAt(i);
+                if (!Character.isISOControl(c)) {
+                    cleaned.append(c);
+                }
+            }
+            String trimmed = cleaned.toString().trim();
+            if (trimmed.isEmpty() || trimmed.length() > 128) {
+                throw BulkExecutionException.badRequest(
+                        "BULK_TENANT_SCOPE_INVALID",
+                        "Tenant scope header is invalid or exceeds 128 characters.");
+            }
+            return trimmed;
         }
 
         @Override

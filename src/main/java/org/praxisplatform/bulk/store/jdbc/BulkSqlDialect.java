@@ -73,4 +73,8 @@ public final class BulkSqlDialect {
     public String forUpdateClause() {
         return "FOR UPDATE";
     }
+
+    public String forUpdateSkipLockedClause() {
+        return vendor == Vendor.POSTGRESQL ? "FOR UPDATE SKIP LOCKED" : "";
+    }
 }

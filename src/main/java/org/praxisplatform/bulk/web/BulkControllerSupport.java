@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.praxisplatform.bulk.api.BulkOperationContext;
 import org.praxisplatform.bulk.api.BulkOperationEngine;
 import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
@@ -37,6 +38,7 @@ import org.praxisplatform.uischema.filter.dto.GenericFilterDTO;
 import org.praxisplatform.uischema.openapi.BatchCanonicalOperationResolver;
 import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
 import org.praxisplatform.uischema.openapi.CanonicalOperationResolver;
+import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
 import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.hateoas.Link;
 import org.springframework.hateoas.Links;
@@ -54,19 +56,21 @@ final class BulkControllerSupport {
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             BulkTenantScopeResolver tenantResolver,
             PraxisBulkProperties properties,
             BulkUniformEvaluationRequest<?, F> request
     ) {
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, false, BulkMode.UNIFORM_UPDATE);
-        return proposalPayload(controller, bulkOperations, engine.evaluateUniform(context, request));
+        return proposalPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.evaluateUniform(context, request));
     }
 
     static PayloadAndLinks<BulkExecution> confirmUniform(
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             BulkTenantScopeResolver tenantResolver,
             PraxisBulkProperties properties,
             BulkConfirmationRequest request,
@@ -74,26 +78,28 @@ final class BulkControllerSupport {
     ) {
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, false, BulkMode.UNIFORM_UPDATE);
-        return executionPayload(controller, bulkOperations, engine.confirm(context, request, idempotencyKey));
+        return executionPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.confirm(context, request, idempotencyKey));
     }
 
     static PayloadAndLinks<BulkProposal> evaluateItems(
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             BulkTenantScopeResolver tenantResolver,
             PraxisBulkProperties properties,
             BulkItemEvaluationRequest<?> request
     ) {
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, true, BulkMode.PER_ITEM_UPDATE);
-        return proposalPayload(controller, bulkOperations, engine.evaluateItems(context, request));
+        return proposalPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.evaluateItems(context, request));
     }
 
     static PayloadAndLinks<BulkExecution> confirmItems(
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             BulkTenantScopeResolver tenantResolver,
             PraxisBulkProperties properties,
             BulkConfirmationRequest request,
@@ -101,22 +107,25 @@ final class BulkControllerSupport {
     ) {
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, true, BulkMode.PER_ITEM_UPDATE);
-        return executionPayload(controller, bulkOperations, engine.confirm(context, request, idempotencyKey));
+        return executionPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.confirm(context, request, idempotencyKey));
     }
 
     static PayloadAndLinks<BulkProposal> getProposal(
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             UUID proposalId
     ) {
-        return proposalPayload(controller, bulkOperations, engine.getProposal(bulkResourceKey(controller), proposalId));
+        return proposalPayload(
+                controller, bulkOperations, bulkOpenApiDocuments, engine.getProposal(bulkResourceKey(controller), proposalId));
     }
 
     static PayloadAndLinks<CursorPage<BulkProposalItemResult<Object>>> getProposalResults(
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             UUID proposalId,
             int size,
             String after
@@ -126,6 +135,7 @@ final class BulkControllerSupport {
         return resultsPayload(
                 controller,
                 bulkOperations,
+                bulkOpenApiDocuments,
                 page,
                 lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL_RESULTS),
                 Map.of("proposalId", proposalId),
@@ -137,15 +147,18 @@ final class BulkControllerSupport {
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             UUID executionId
     ) {
-        return executionPayload(controller, bulkOperations, engine.getExecution(bulkResourceKey(controller), executionId));
+        return executionPayload(
+                controller, bulkOperations, bulkOpenApiDocuments, engine.getExecution(bulkResourceKey(controller), executionId));
     }
 
     static PayloadAndLinks<CursorPage<BulkItemResult<Object>>> getExecutionResults(
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             UUID executionId,
             int size,
             String after
@@ -155,6 +168,7 @@ final class BulkControllerSupport {
         return resultsPayload(
                 controller,
                 bulkOperations,
+                bulkOpenApiDocuments,
                 page,
                 lifecycleOperationId(controller, BulkResourceOperation.Role.EXECUTION_RESULTS),
                 Map.of("executionId", executionId),
@@ -166,15 +180,18 @@ final class BulkControllerSupport {
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             UUID executionId
     ) {
-        return executionPayload(controller, bulkOperations, engine.cancelExecution(bulkResourceKey(controller), executionId));
+        return executionPayload(
+                controller, bulkOperations, bulkOpenApiDocuments, engine.cancelExecution(bulkResourceKey(controller), executionId));
     }
 
     static <P, F extends GenericFilterDTO> PayloadAndLinks<BulkProposal> evaluateDomainCommand(
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             ActionDefinitionRegistry bulkActions,
             BulkTenantScopeResolver tenantResolver,
             PraxisBulkProperties properties,
@@ -183,13 +200,15 @@ final class BulkControllerSupport {
     ) {
         BulkOperationContext context = commandContext(
                 controller, bulkActions, tenantResolver, properties, actionId);
-        return proposalPayload(controller, bulkOperations, engine.evaluateDomainCommand(context, request));
+        return proposalPayload(
+                controller, bulkOperations, bulkOpenApiDocuments, engine.evaluateDomainCommand(context, request));
     }
 
     static PayloadAndLinks<BulkExecution> confirmDomainCommand(
             Object controller,
             BulkOperationEngine engine,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             ActionDefinitionRegistry bulkActions,
             BulkTenantScopeResolver tenantResolver,
             PraxisBulkProperties properties,
@@ -199,7 +218,8 @@ final class BulkControllerSupport {
     ) {
         BulkOperationContext context = commandContext(
                 controller, bulkActions, tenantResolver, properties, actionId);
-        return executionPayload(controller, bulkOperations, engine.confirm(context, request, idempotencyKey));
+        return executionPayload(
+                controller, bulkOperations, bulkOpenApiDocuments, engine.confirm(context, request, idempotencyKey));
     }
 
     private static BulkOperationContext updateContext(
@@ -219,7 +239,7 @@ final class BulkControllerSupport {
         );
         CanonicalOperationRef ref = resolveOperationRef(
                 controller, bulkOperations, operationId, items ? "/bulk/update-items" : "/bulk/update");
-        int maxTargets = atomicity == ActionCollectionAtomicity.ATOMIC ? atomicLimit(properties) : defaultLimit(properties);
+        int maxTargets = effectiveConfiguredLimit(properties, operationId, atomicity);
         return new BulkOperationContext(
                 resourceKey,
                 operationId,
@@ -253,7 +273,7 @@ final class BulkControllerSupport {
         ActionDefinition action = matches.getFirst();
         String operationId = action.operation().operationId();
         ActionCollectionAtomicity atomicity = resolveCommandAtomicity(action);
-        int maxTargets = atomicity == ActionCollectionAtomicity.ATOMIC ? atomicLimit(properties) : defaultLimit(properties);
+        int maxTargets = effectiveConfiguredLimit(properties, operationId, atomicity);
         if (action.execution() != null
                 && action.execution().selection() != null
                 && action.execution().selection().maxItems() != null
@@ -319,57 +339,64 @@ final class BulkControllerSupport {
     private static PayloadAndLinks<BulkProposal> proposalPayload(
             Object controller,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             BulkProposal proposal
     ) {
         var variables = Map.<String, Object>of("proposalId", proposal.proposalId());
-        String proposalOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL);
-        String resultsOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL_RESULTS);
-        var operations = resolveBulkReadOperations(
-                controller,
-                bulkOperations,
-                List.of(proposalOpId, resultsOpId),
-                Map.of(
-                        proposalOpId, "/bulk/proposals/{proposalId}",
-                        resultsOpId, "/bulk/proposals/{proposalId}/results"
-                )
-        );
-        Links links = Links.of(
-                readLink(operations.get(proposalOpId), variables, "self", null, null),
-                readLink(operations.get(resultsOpId), variables, "results", null, null)
-        );
+        Links links = withBulkLinkScope(bulkOpenApiDocuments, () -> {
+            String proposalOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL);
+            String resultsOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL_RESULTS);
+            var operations = resolveBulkReadOperations(
+                    controller,
+                    bulkOperations,
+                    List.of(proposalOpId, resultsOpId),
+                    Map.of(
+                            proposalOpId, "/bulk/proposals/{proposalId}",
+                            resultsOpId, "/bulk/proposals/{proposalId}/results"
+                    )
+            );
+            return Links.of(
+                    readLink(operations.get(proposalOpId), variables, "self", null, null),
+                    readLink(operations.get(resultsOpId), variables, "results", null, null)
+            );
+        });
         return new PayloadAndLinks<>(proposal, links);
     }
 
     private static PayloadAndLinks<BulkExecution> executionPayload(
             Object controller,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             BulkExecution execution
     ) {
         var variables = Map.<String, Object>of("executionId", execution.executionId());
-        String executionOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.EXECUTION);
-        String resultsOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.EXECUTION_RESULTS);
-        String proposalOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL);
-        var operations = resolveBulkReadOperations(
-                controller,
-                bulkOperations,
-                List.of(executionOpId, resultsOpId, proposalOpId),
-                Map.of(
-                        executionOpId, "/bulk/executions/{executionId}",
-                        resultsOpId, "/bulk/executions/{executionId}/results",
-                        proposalOpId, "/bulk/proposals/{proposalId}"
-                )
-        );
-        Links links = Links.of(
-                readLink(operations.get(executionOpId), variables, "self", null, null),
-                readLink(operations.get(resultsOpId), variables, "results", null, null),
-                readLink(operations.get(proposalOpId), Map.of("proposalId", execution.proposalId()), "proposal", null, null)
-        );
+        Links links = withBulkLinkScope(bulkOpenApiDocuments, () -> {
+            String executionOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.EXECUTION);
+            String resultsOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.EXECUTION_RESULTS);
+            String proposalOpId = lifecycleOperationId(controller, BulkResourceOperation.Role.PROPOSAL);
+            var operations = resolveBulkReadOperations(
+                    controller,
+                    bulkOperations,
+                    List.of(executionOpId, resultsOpId, proposalOpId),
+                    Map.of(
+                            executionOpId, "/bulk/executions/{executionId}",
+                            resultsOpId, "/bulk/executions/{executionId}/results",
+                            proposalOpId, "/bulk/proposals/{proposalId}"
+                    )
+            );
+            return Links.of(
+                    readLink(operations.get(executionOpId), variables, "self", null, null),
+                    readLink(operations.get(resultsOpId), variables, "results", null, null),
+                    readLink(operations.get(proposalOpId), Map.of("proposalId", execution.proposalId()), "proposal", null, null)
+            );
+        });
         return new PayloadAndLinks<>(execution, links);
     }
 
     private static <T> PayloadAndLinks<CursorPage<T>> resultsPayload(
             Object controller,
             CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
             CursorPage<T> page,
             String operationId,
             Map<String, ?> variables,
@@ -378,17 +405,24 @@ final class BulkControllerSupport {
         String fallbackSuffix = variables.containsKey("proposalId")
                 ? "/bulk/proposals/{proposalId}/results"
                 : "/bulk/executions/{executionId}/results";
-        var op = resolveBulkReadOperations(
-                controller, bulkOperations, List.of(operationId), Map.of(operationId, fallbackSuffix)).get(operationId);
-        var links = new ArrayList<Link>();
-        links.add(readLink(op, variables, "self", page.size(), after));
-        if (page.next() != null) {
-            links.add(readLink(op, variables, "next", page.size(), page.next()));
-        }
-        if (page.prev() != null) {
-            links.add(readLink(op, variables, "prev", page.size(), page.prev()));
-        }
-        return new PayloadAndLinks<>(page, Links.of(links));
+        Links resultLinks = withBulkLinkScope(bulkOpenApiDocuments, () -> {
+            var op = resolveBulkReadOperations(
+                    controller, bulkOperations, List.of(operationId), Map.of(operationId, fallbackSuffix)).get(operationId);
+            var links = new ArrayList<Link>();
+            links.add(readLink(op, variables, "self", page.size(), after));
+            if (page.next() != null) {
+                links.add(readLink(op, variables, "next", page.size(), page.next()));
+            }
+            if (page.prev() != null) {
+                links.add(readLink(op, variables, "prev", page.size(), page.prev()));
+            }
+            return Links.of(links);
+        });
+        return new PayloadAndLinks<>(page, resultLinks);
+    }
+
+    private static <T> T withBulkLinkScope(OpenApiDocumentService openApiDocuments, Supplier<T> links) {
+        return openApiDocuments != null ? openApiDocuments.withSchemaCacheReadLock(links) : links.get();
     }
 
     private static Map<String, CanonicalOperationRef> resolveBulkReadOperations(
@@ -487,11 +521,21 @@ final class BulkControllerSupport {
         return resolver != null ? resolver.currentCorrelationId() : null;
     }
 
-    private static int defaultLimit(PraxisBulkProperties properties) {
-        return properties != null ? properties.getDefaultMaxTargets() : 200;
-    }
-
-    private static int atomicLimit(PraxisBulkProperties properties) {
-        return properties != null ? properties.getAtomicMaxTargets() : 50;
+    private static int effectiveConfiguredLimit(
+            PraxisBulkProperties properties,
+            String operationId,
+            ActionCollectionAtomicity atomicity
+    ) {
+        int ceiling = atomicity == ActionCollectionAtomicity.ATOMIC ? 50 : 200;
+        if (properties == null) {
+            return ceiling;
+        }
+        var override = properties.getOperations().get(operationId);
+        int configured = (override != null && override.getMaxTargets() != null)
+                ? override.getMaxTargets()
+                : (atomicity == ActionCollectionAtomicity.ATOMIC
+                ? properties.getAtomicMaxTargets()
+                : properties.getDefaultMaxTargets());
+        return Math.max(1, Math.min(ceiling, configured));
     }
 }

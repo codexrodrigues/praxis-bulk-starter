@@ -23,8 +23,14 @@ public record BulkOperationContext(
         if (resourceKey == null || resourceKey.isBlank()) {
             throw new IllegalArgumentException("resourceKey must not be blank");
         }
+        if (resourceKey.length() > 160) {
+            throw new IllegalArgumentException("resourceKey must not exceed 160 characters");
+        }
         if (operationId == null || operationId.isBlank()) {
             throw new IllegalArgumentException("operationId must not be blank");
+        }
+        if (operationId.length() > 200) {
+            throw new IllegalArgumentException("operationId must not exceed 200 characters");
         }
         Objects.requireNonNull(operationRef, "operationRef is required");
         Objects.requireNonNull(mode, "mode is required");
@@ -38,8 +44,14 @@ public record BulkOperationContext(
         if (tenantScope == null || tenantScope.isBlank()) {
             throw new IllegalArgumentException("tenantScope must not be blank");
         }
+        if (tenantScope.length() > 128) {
+            throw new IllegalArgumentException("tenantScope must not exceed 128 characters");
+        }
         if (actor == null || actor.isBlank()) {
             throw new IllegalArgumentException("actor must not be blank");
+        }
+        if (actor.length() > 160) {
+            throw new IllegalArgumentException("actor must not exceed 160 characters");
         }
         if (correlationId == null || correlationId.isBlank()) {
             correlationId = null;
