@@ -1,0 +1,28 @@
+{
+  "org.praxisplatform.bulk.store.jdbc.JdbcBulkStoreNeonIT": [
+    "concurrentConfirmWithSameIdempotencyKeyProducesOneReservationAndSevenReplays",
+    "concurrentConfirmWithDistinctKeysProducesOneReservationAndSevenConsumed",
+    "reusedIdempotencyKeyAcrossDifferentProposalsConflictsWithoutBurningSecondProposal",
+    "concurrencyQuotaRejectionDoesNotConsumeProposal",
+    "incrementalReceiptsPreserveIntegerAndStringWireIdsAndExecutionSurvivesProposalPurge",
+    "reconcileExpiredLeasesTransitionsStaleWorkersToReconciliationRequired",
+    "actorScopedIdempotencyLeaseRenewalAndUpdateGuardAfterExternalReconciliation",
+    "clockSkewItemTotalsReconciliationStaleReconcilePurgeAndNonRaceErrorPropagation",
+    "reconcileExpiredLeasesBatchesItemTotalsAcrossMultipleExecutions"
+  ],
+  "org.praxisplatform.bulk.engine.BulkJpaPersistenceNeonIT": [
+    "dryRunRollbackLeavesEntitiesUntouchedAndPerItemCommitBumpsHibernateVersion",
+    "perItemUniqueConstraintAndBeanValidationAtCommitAreTranslatedAndSanitized",
+    "atomicUniqueConstraintRollbackAtFlushRevertsPriorEntityMutationAndReportsExecutionDiagnostic",
+    "hibernateStaleObjectStateAtCommitMapsToVersionConflict",
+    "querySelectionWithRealJpaExcludesIdsRollsBackDryRunAndCommitsConfirmed",
+    "atomicDomainCommandHandlerWithRealJpaCommitsAndRollsBackCleanly",
+    "atomicSharedSingleConnectionHikariPoolDoesNotDeadlock"
+  ],
+  "org.praxisplatform.bulk.autoconfig.BulkFlywayNeonIT": [
+    "flywayInitializerMigratesSharedSchemaWithPreExistingHostTables"
+  ],
+  "org.praxisplatform.bulk.store.jdbc.JdbcBulkStorePostgresIT": [
+    "schemaQualifiedConcurrencyQuotasReceiptsAndLeaseReconciliationWorkOnPostgres17"
+  ]
+}

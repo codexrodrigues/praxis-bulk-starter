@@ -5,11 +5,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.zaxxer.hikari.HikariDataSource;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.validation.Valid;
-import java.sql.Connection;
-import java.sql.Statement;
-import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -22,12 +20,12 @@ import org.praxisplatform.bulk.api.BulkOperationEngine;
 import org.praxisplatform.bulk.engine.BulkMaintenanceService;
 import org.praxisplatform.bulk.engine.DefaultBulkCapabilityContractProvider;
 import org.praxisplatform.bulk.engine.SpringSyncBulkExecutor;
-import org.praxisplatform.bulk.model.StoredBulkProposal;
 import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkIntentRedactor;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
+import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
 import org.praxisplatform.bulk.store.jdbc.JdbcBulkStore;
 import org.praxisplatform.bulk.store.memory.InMemoryBulkStore;
 import org.praxisplatform.bulk.web.AbstractBulkResourceController;
@@ -46,20 +44,16 @@ import org.praxisplatform.uischema.bulk.BulkDomainCommandAdapter;
 import org.praxisplatform.uischema.bulk.BulkDomainResourceAdapter;
 import org.praxisplatform.uischema.bulk.BulkEditableFields;
 import org.praxisplatform.uischema.bulk.BulkExecution;
-import org.praxisplatform.uischema.bulk.BulkExecutionMode;
 import org.praxisplatform.uischema.bulk.BulkIdentityCodec;
 import org.praxisplatform.uischema.bulk.BulkIdentityCodecs;
 import org.praxisplatform.uischema.bulk.BulkMode;
 import org.praxisplatform.uischema.bulk.BulkProposal;
-import org.praxisplatform.uischema.bulk.BulkProposalStatus;
-import org.praxisplatform.uischema.bulk.BulkProposalTotals;
 import org.praxisplatform.uischema.bulk.BulkResourceOperation;
 import org.praxisplatform.uischema.bulk.BulkResourceOperations;
 import org.praxisplatform.uischema.capability.CapabilityService;
 import org.praxisplatform.uischema.capability.ResourceStructuralCapabilities;
 import org.praxisplatform.uischema.configuration.OpenApiUiSchemaAutoConfiguration;
 import org.praxisplatform.uischema.filter.dto.GenericFilterDTO;
-import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
 import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
 import org.praxisplatform.uischema.rest.response.RestApiResponse;
 import org.praxisplatform.uischema.service.base.BaseResourceService;
@@ -69,7 +63,9 @@ import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
 import org.springframework.boot.autoconfigure.jdbc.DataSourceTransactionManagerAutoConfiguration;
 import org.springframework.boot.autoconfigure.jdbc.JdbcTemplateAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration;
+import org.springframework.boot.test.context.assertj.AssertableApplicationContext;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.context.runner.ContextConsumer;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -77,7 +73,6 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -113,14 +108,26 @@ class BulkDataSourceIsolationAutoConfigurationTest {
             ))
             .withBean(com.fasterxml.jackson.databind.ObjectMapper.class, com.fasterxml.jackson.databind.ObjectMapper::new);
 
+    // Isolate pool construction because the dedicated Hikari constructor eagerly connects.
+    // The context still runs the starter's factory, primary selection and transaction-manager wiring.
+    private static void runWithoutConnections(ApplicationContextRunner runner, ContextConsumer<AssertableApplicationContext> assertions) {
+        try (var pools = Mockito.mockConstruction(HikariDataSource.class)) {
+            runner.withBean(BulkSqlDialect.class, () -> new BulkSqlDialect(BulkSqlDialect.Vendor.POSTGRESQL, "test_bulk"))
+                    .run(assertions);
+            for (HikariDataSource pool : pools.constructed()) {
+                assertThat(Mockito.mockingDetails(pool).getInvocations())
+                        .noneMatch(call -> call.getMethod().getName().equals("getConnection"));
+            }
+        }
+    }
+
     @Test
     void sharesHostPrimaryDataSourceByDefault() {
-        jdbcRunner.withPropertyValues(
-                        "spring.datasource.url=jdbc:h2:mem:host_shared;DB_CLOSE_DELAY=-1",
-                        "spring.datasource.username=sa",
+        runWithoutConnections(jdbcRunner.withPropertyValues(
+                        "spring.datasource.url=jdbc:postgresql://offline.invalid/host_shared",
+                        "spring.datasource.username=app_role",
                         "spring.datasource.password="
-                )
-                .run(context -> {
+                ), context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(DataSource.class);
                     assertThat(context).doesNotHaveBean("bulkDataSource");
@@ -133,15 +140,14 @@ class BulkDataSourceIsolationAutoConfigurationTest {
 
     @Test
     void isolatesBulkDataSourceWhilePreservingHostPrimaryBeans() {
-        jdbcRunner.withPropertyValues(
-                        "spring.datasource.url=jdbc:h2:mem:host_primary;DB_CLOSE_DELAY=-1",
-                        "spring.datasource.username=sa",
+        runWithoutConnections(jdbcRunner.withPropertyValues(
+                        "spring.datasource.url=jdbc:postgresql://offline.invalid/host_primary",
+                        "spring.datasource.username=app_role",
                         "spring.datasource.password=",
-                        "praxis.bulk.datasource.url=jdbc:h2:mem:bulk_isolated;DB_CLOSE_DELAY=-1",
-                        "praxis.bulk.datasource.username=sa",
+                        "praxis.bulk.datasource.url=jdbc:postgresql://offline.invalid/bulk_isolated",
+                        "praxis.bulk.datasource.username=app_role",
                         "praxis.bulk.datasource.password="
-                )
-                .run(context -> {
+                ), context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context.getBean(DataSource.class))
                             .isSameAs(context.getBean("dataSource", DataSource.class));
@@ -158,15 +164,14 @@ class BulkDataSourceIsolationAutoConfigurationTest {
 
     @Test
     void rejectsBulkDataSourceMatchingPrimaryUrlAndCredentials() {
-        jdbcRunner.withPropertyValues(
-                        "spring.datasource.url=jdbc:h2:mem:same_db;DB_CLOSE_DELAY=-1",
-                        "spring.datasource.username=sa",
+        runWithoutConnections(jdbcRunner.withPropertyValues(
+                        "spring.datasource.url=jdbc:postgresql://offline.invalid/same_db",
+                        "spring.datasource.username=app_role",
                         "spring.datasource.password=",
-                        "praxis.bulk.datasource.url=jdbc:h2:mem:same_db;DB_CLOSE_DELAY=-1",
-                        "praxis.bulk.datasource.username=sa",
+                        "praxis.bulk.datasource.url=jdbc:postgresql://offline.invalid/same_db",
+                        "praxis.bulk.datasource.username=app_role",
                         "praxis.bulk.datasource.password="
-                )
-                .run(context -> {
+                ), context -> {
                     assertThat(context).hasFailed();
                     assertThat(context.getStartupFailure())
                             .hasRootCauseMessage(
@@ -184,60 +189,6 @@ class BulkDataSourceIsolationAutoConfigurationTest {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(InMemoryBulkStore.class);
                     assertThat(context).hasSingleBean(BulkOperationEngine.class);
-                });
-    }
-
-    @Test
-    void flywayInitializerMigratesSharedSchemaWithPreExistingHostTables() throws Exception {
-        String dbName = "shared_preexisting_" + UUID.randomUUID().toString().replace("-", "");
-        String jdbcUrl = "jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE";
-        DriverManagerDataSource setupDs = new DriverManagerDataSource(jdbcUrl, "sa", "");
-        try (Connection conn = setupDs.getConnection(); Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE TABLE host_existing (id INT PRIMARY KEY)");
-            stmt.execute("INSERT INTO host_existing (id) VALUES (1)");
-        }
-
-        jdbcRunner.withPropertyValues(
-                        "spring.datasource.url=" + jdbcUrl,
-                        "spring.datasource.username=sa",
-                        "spring.datasource.password=",
-                        "praxis.bulk.flyway.enabled=true"
-                )
-                .run(context -> {
-                    assertThat(context).hasNotFailed();
-                    var migration = context.getBean(PraxisBulkAutoConfiguration.BulkFlywayMigrationResult.class);
-                    assertThat(migration.migrationsExecuted()).isEqualTo(1);
-
-                    BulkProposalStore proposalStore = context.getBean(BulkProposalStore.class);
-                    UUID id = UUID.randomUUID();
-                    Instant now = Instant.now();
-                    ObjectMapper mapper = context.getBean(ObjectMapper.class);
-                    proposalStore.saveProposal(
-                            new StoredBulkProposal(
-                                    id,
-                                    "default",
-                                    "hr.items",
-                                    "hr.items.bulk.update",
-                                    new CanonicalOperationRef("hr", "hr.items.bulk.update", "/api/items/bulk/update", "POST"),
-                                    BulkMode.UNIFORM_UPDATE,
-                                    BulkExecutionMode.SYNC,
-                                    ActionCollectionAtomicity.PER_ITEM,
-                                    BulkProposalStatus.READY,
-                                    "alice",
-                                    null,
-                                    1,
-                                    new BulkProposalTotals(1, 1, 1, 0),
-                                    mapper.createObjectNode(),
-                                    null,
-                                    List.of(),
-                                    List.of(),
-                                    now,
-                                    now.plusSeconds(600),
-                                    null
-                            ),
-                            List.of()
-                    );
-                    assertThat(proposalStore.findProposal("default", "hr.items", id)).isPresent();
                 });
     }
 
@@ -347,7 +298,7 @@ class BulkDataSourceIsolationAutoConfigurationTest {
 
     @Test
     void markNonBulkPrimarySkipsConfigInfrastructureBeansAndVerifyDistinctAllowsDifferentCurrentSchema() throws Exception {
-        new ApplicationContextRunner()
+        runWithoutConnections(new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(
                         BulkDataSourceIsolationAutoConfiguration.class,
                         PraxisBulkAutoConfiguration.class
@@ -355,14 +306,13 @@ class BulkDataSourceIsolationAutoConfigurationTest {
                 .withUserConfiguration(ConfigAndAppInfraConfig.class)
                 .withBean(ObjectMapper.class, ObjectMapper::new)
                 .withPropertyValues(
-                        "spring.datasource.url=jdbc:h2:mem:app_ds;DB_CLOSE_DELAY=-1",
-                        "spring.datasource.username=sa",
+                        "spring.datasource.url=jdbc:postgresql://offline.invalid/app_ds",
+                        "spring.datasource.username=app_role",
                         "spring.datasource.password=",
-                        "praxis.bulk.datasource.url=jdbc:h2:mem:bulk_ds;DB_CLOSE_DELAY=-1",
-                        "praxis.bulk.datasource.username=sa",
+                        "praxis.bulk.datasource.url=jdbc:postgresql://offline.invalid/bulk_ds",
+                        "praxis.bulk.datasource.username=app_role",
                         "praxis.bulk.datasource.password="
-                )
-                .run(context -> {
+                ), context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context.getBean(DataSource.class))
                             .isSameAs(context.getBean("appSecondaryDataSource", DataSource.class));
@@ -409,27 +359,25 @@ class BulkDataSourceIsolationAutoConfigurationTest {
 
     @Test
     void configuresNestedLeaseRenewalOnlyWhenStoreIsIsolatedFromHostDataSource() {
-        jdbcRunner.withPropertyValues(
-                        "spring.datasource.url=jdbc:h2:mem:shared_nested_lease;DB_CLOSE_DELAY=-1",
-                        "spring.datasource.username=sa",
+        runWithoutConnections(jdbcRunner.withPropertyValues(
+                        "spring.datasource.url=jdbc:postgresql://offline.invalid/shared_nested_lease",
+                        "spring.datasource.username=app_role",
                         "spring.datasource.password="
-                )
-                .run(context -> {
+                ), context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(ReflectionTestUtils.getField(
                             context.getBean(SpringSyncBulkExecutor.class), "allowNestedLeaseRenewal"))
                             .isEqualTo(false);
                 });
 
-        jdbcRunner.withPropertyValues(
-                        "spring.datasource.url=jdbc:h2:mem:host_nested_lease;DB_CLOSE_DELAY=-1",
-                        "spring.datasource.username=sa",
+        runWithoutConnections(jdbcRunner.withPropertyValues(
+                        "spring.datasource.url=jdbc:postgresql://offline.invalid/host_nested_lease",
+                        "spring.datasource.username=app_role",
                         "spring.datasource.password=",
-                        "praxis.bulk.datasource.url=jdbc:h2:mem:bulk_nested_lease;DB_CLOSE_DELAY=-1",
-                        "praxis.bulk.datasource.username=sa",
+                        "praxis.bulk.datasource.url=jdbc:postgresql://offline.invalid/bulk_nested_lease",
+                        "praxis.bulk.datasource.username=app_role",
                         "praxis.bulk.datasource.password="
-                )
-                .run(context -> {
+                ), context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(ReflectionTestUtils.getField(
                             context.getBean(SpringSyncBulkExecutor.class), "allowNestedLeaseRenewal"))
@@ -539,12 +487,12 @@ class BulkDataSourceIsolationAutoConfigurationTest {
     static class ConfigAndAppInfraConfig {
         @Bean(name = "configDataSource")
         DataSource configDataSource() {
-            return new DriverManagerDataSource("jdbc:h2:mem:cfg_ds;DB_CLOSE_DELAY=-1", "sa", "");
+            return new HikariDataSource();
         }
 
         @Bean(name = "appSecondaryDataSource")
         DataSource appSecondaryDataSource() {
-            return new DriverManagerDataSource("jdbc:h2:mem:app_ds;DB_CLOSE_DELAY=-1", "sa", "");
+            return new HikariDataSource();
         }
 
         @Bean(name = "configTransactionManager")

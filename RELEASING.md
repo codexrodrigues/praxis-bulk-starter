@@ -1,23 +1,30 @@
-# Releasing `praxis-bulk-starter`
+# Preparação e publicação do Bulk Starter
 
-**RC.3 em preparação.** A revisão dos diagnósticos passou pelos testes focais sem banco e pelo empacotamento sem assinatura. O gate integral permanece pendente. A criação da tag requer a conclusão das validações pré-corte e autorização de publicação.
+## Validação da candidata
 
-## Validação antes do corte
-
-Os testes e o empacotamento integrais do repositório usam os comandos abaixo. O perfil `ci-smoke-unit` inclui 22 testes acoplados a H2 nas suítes de JDBC, JPA e autoconfiguração. O `clean verify` assinado da esteira de publicação também seleciona esse perfil.
+Execute as provas no commit candidato, com JDK 21 e árvore limpa. A suíte sem banco inclui os cinco testes de composição de `DataSource` e transações. A CI de PR e de `main` também executa os contratos Python.
 
 ```bash
-mvn -B -P ci-smoke-unit clean test
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/release -p 'test_*.py' -v
 mvn -B -P release,ci-smoke-unit -Dgpg.skip=true clean package
-mvn -B -P release clean
 ```
 
-No workspace `praxis-plataform`, toda validação que depende de banco exige uma branch remota Neon isolada e atribuída ao ensaio, conforme `docs/engineering/ciclo-de-vida-neon.md` na raiz do workspace. Enquanto os 22 testes exigirem H2, execute apenas a seleção sem banco e registre o gate integral como pendente. Configurar uma URL Neon por si só não troca o banco fixado nas fixtures.
+O gate remoto requer Neon CLI `neon@9.10.0`, Python com `psycopg[binary]==3.2.13` e uma baseline de testes PostgreSQL 17 durável com um banco `neondb`. A autenticação local usa a sessão da CLI. O projeto e a branch pai são atribuições explícitas do responsável pela campanha. O runner cria uma child com prazo de 90 minutos, verifica a expiração nativa e o endpoint direto e cria um banco exclusivo dentro dela. As migrações usam o owner. As leituras, escritas e transações de domínio usam um login restrito ao qual a fixture concede os privilégios necessários nos schemas da prova.
 
-Mudanças em `src/main/resources/db/bulk/migration/` ou no `JdbcBulkStore` exigem também prova de migração e concorrência em PostgreSQL 17 na branch Neon atribuída. A alteração de diagnóstico da RC.3 preserva SQL e armazenamento. O workflow manual `bulk-postgres-migration.yml` usa PostgreSQL 17 no runner e, portanto, não atende à exigência de Neon do workspace.
+```bash
+# Defina BULK_NEON_PROJECT_ID e BULK_NEON_PARENT_ID para a baseline atribuída.
+python3 tools/release/bulk_neon_gate.py
+```
 
-## Publicação
+O runner executa o perfil Maven `neon-gate` e confere os relatórios de 18 métodos com o [inventário](tools/release/bulk-neon-tests.json). São nove testes JDBC, sete JPA, um Flyway com dados do host preexistentes e o teste PostgreSQL de concorrência que já existia. O recibo em `target/bulk-neon-gate.json` identifica commit, árvore, branch, endpoint, identidades e resultado por método. O sucesso exige todos os casos executados e a ausência da child e de seus endpoints após a limpeza. O gate comprova PostgreSQL 17. As migrações H2 continuam distribuídas no starter.
 
-1. Após concluir as validações pré-corte e obter autorização, dispare `.github/workflows/release.yml` em `main` com `create_tag=true` e `version=0.1.0-rc.3`. O workflow confere o HEAD remoto e a disponibilidade da tag, aplica a versão ao POM e só cria um commit se o POM tiver mudado.
-2. Acompanhe a publicação disparada pela tag e aguarde o POM da coordenada `io.github.codexrodrigues:praxis-bulk-starter:0.1.0-rc.3` ficar disponível no Maven Central antes de atualizar os consumidores.
+## Evidência externa e corte da RC.3
+
+A prova com banco é executada pelo responsável pela candidata fora do GitHub Actions. Os workflows executam os testes sem banco, verificam o recibo por Git e consultam a revisão do PR no GitHub. A autenticação da CLI Neon permanece na máquina da prova.
+
+1. Prepare o commit da versão final no POM. Rode a prova sobre esse SHA, em uma árvore limpa. Preserve o recibo antes de outro `mvn clean`.
+2. Em um único commit imediatamente após a candidata, adicione exclusivamente a cópia integral do recibo em `docs/release-evidence/bulk-neon/<SHA-completo-da-candidata>.json`. Se outro commit entrar em `main` antes da integração ou o método de merge reescrever o SHA testado, repita a prova sobre o novo commit candidato. O PR de evidência deve preservar essa relação de pai único e a árvore revisada.
+3. Com a evidência revisada e integrada no topo de `main`, o dispatch de `release.yml` com a versão exata e `create_tag=false` verifica a prova, os contratos e o empacotamento. Quando houver autorização para cortar, `create_tag=true` cria a tag anotada sobre o **commit testado**. O trailer `Bulk-Release-Attestation` referencia o commit que contém o recibo.
+4. No evento de tag, a publicação confere novamente o vínculo entre fonte, evidência e revisão antes da assinatura e do envio ao Maven Central. Confirme a disponibilidade de `io.github.codexrodrigues:praxis-bulk-starter:0.1.0-rc.3` no Central antes de atualizar consumidores.
+
+Uma interrupção da prova mantém a atribuição da child em `artifacts/bulk-neon-intent.json`. Com as mesmas variáveis de projeto e pai, execute `python3 tools/release/bulk_neon_gate.py --cleanup` para reconciliar a exclusão e os endpoints. Um ensaio interrompido exige nova prova completa para autorizar o corte.

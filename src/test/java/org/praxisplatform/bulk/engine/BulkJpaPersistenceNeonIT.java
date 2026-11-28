@@ -8,7 +8,6 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -18,8 +17,6 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import jakarta.validation.constraints.NotBlank;
-import java.sql.Connection;
-import java.sql.Statement;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -29,8 +26,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
-import org.flywaydb.core.Flyway;
-import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -43,6 +38,7 @@ import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
 import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
 import org.praxisplatform.bulk.store.jdbc.JdbcBulkStore;
+import org.praxisplatform.bulk.test.NeonTestDatabase;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.annotation.BulkEditable;
 import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
@@ -79,8 +75,8 @@ import org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@Tag("unit")
-class BulkJpaPersistenceTest {
+@Tag("neon")
+class BulkJpaPersistenceNeonIT {
 
     @Entity
     @Table(name = "bulk_jpa_item")
@@ -123,11 +119,9 @@ class BulkJpaPersistenceTest {
     }
 
     private ObjectMapper mapper;
-    private JdbcDataSource dataSource;
+    private NeonTestDatabase database;
     private JdbcTemplate jdbcTemplate;
     private LocalContainerEntityManagerFactoryBean emfBean;
-    private EntityManagerFactory emf;
-    private JpaTransactionManager jpaTxManager;
     private DefaultBulkOperationEngine engine;
     private final AtomicBoolean bumpVersionConcurrentlyOnItem1 = new AtomicBoolean(false);
     private final AtomicBoolean failAtomicHandlerAfterMutation = new AtomicBoolean(false);
@@ -139,45 +133,18 @@ class BulkJpaPersistenceTest {
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
                 .build();
 
-        String dbName = "bulk_jpa_" + UUID.randomUUID().toString().replace("-", "");
-        dataSource = new JdbcDataSource();
-        dataSource.setURL("jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE");
-        dataSource.setUser("sa");
-        dataSource.setPassword("");
+        database = NeonTestDatabase.open();
+        database.migrateBulk();
+        LocalContainerEntityManagerFactoryBean schemaOwner = entityManagerFactory(database.ownerDataSource(), "create-only");
+        schemaOwner.destroy();
+        database.grantRuntimeDomainAccess();
 
-        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE SCHEMA IF NOT EXISTS praxis_bulk");
-            stmt.execute("SET SCHEMA PUBLIC");
-        }
-
-        Flyway.configure()
-                .dataSource(dataSource)
-                .schemas("praxis_bulk")
-                .defaultSchema("praxis_bulk")
-                .createSchemas(false)
-                .locations("classpath:db/bulk/migration/h2")
-                .load()
-                .migrate();
-
+        DataSource dataSource = database.runtimeDataSource();
         jdbcTemplate = new JdbcTemplate(dataSource);
-        jdbcTemplate.execute("SET SCHEMA PUBLIC");
+        emfBean = entityManagerFactory(dataSource, "validate");
+        EntityManagerFactory emf = emfBean.getObject();
 
-        emfBean = new LocalContainerEntityManagerFactoryBean();
-        emfBean.setDataSource(dataSource);
-        emfBean.setPackagesToScan(BulkJpaPersistenceTest.class.getPackageName());
-        HibernateJpaVendorAdapter vendor = new HibernateJpaVendorAdapter();
-        vendor.setShowSql(false);
-        vendor.setGenerateDdl(true);
-        emfBean.setJpaVendorAdapter(vendor);
-        Properties jpaProps = new Properties();
-        jpaProps.put("hibernate.hbm2ddl.auto", "create-drop");
-        jpaProps.put("hibernate.dialect", "org.hibernate.dialect.H2Dialect");
-        jpaProps.put("jakarta.persistence.validation.mode", "callback");
-        emfBean.setJpaProperties(jpaProps);
-        emfBean.afterPropertiesSet();
-        emf = emfBean.getObject();
-
-        jpaTxManager = new JpaTransactionManager(emf);
+        JpaTransactionManager jpaTxManager = new JpaTransactionManager(emf);
         EntityManager sharedEm = SharedEntityManagerCreator.createSharedEntityManager(emf);
 
         TransactionTemplate setupTx = new TransactionTemplate(jpaTxManager);
@@ -263,7 +230,7 @@ class BulkJpaPersistenceTest {
                     entity.setStatus(candidate.get("status").asText());
                 }
                 if (id == 1L && bumpVersionConcurrentlyOnItem1.compareAndSet(true, false)) {
-                    jdbcTemplate.update("UPDATE public.bulk_jpa_item SET version = version + 1 WHERE id = 1");
+                    jdbcTemplate.update("UPDATE bulk_jpa_item SET version = version + 1 WHERE id = 1");
                 }
             }
 
@@ -273,7 +240,7 @@ class BulkJpaPersistenceTest {
             }
         };
 
-        BulkSqlDialect dialect = BulkSqlDialect.detect(dataSource, "praxis_bulk");
+        BulkSqlDialect dialect = BulkSqlDialect.detect(dataSource, database.bulkSchema());
         JdbcBulkStore jdbcStore = new JdbcBulkStore(
                 new NamedParameterJdbcTemplate(dataSource),
                 new DataSourceTransactionManager(dataSource),
@@ -343,10 +310,26 @@ class BulkJpaPersistenceTest {
                 BulkMetricsRecorder.NOOP);
     }
 
+    private LocalContainerEntityManagerFactoryBean entityManagerFactory(DataSource source, String schemaAction) {
+        var factory = new LocalContainerEntityManagerFactoryBean();
+        factory.setDataSource(source);
+        factory.setPackagesToScan(BulkJpaPersistenceNeonIT.class.getPackageName());
+        factory.setJpaVendorAdapter(new HibernateJpaVendorAdapter());
+        Properties settings = new Properties();
+        settings.put("hibernate.hbm2ddl.auto", schemaAction);
+        settings.put("hibernate.default_schema", database.domainSchema());
+        settings.put("jakarta.persistence.validation.mode", "callback");
+        factory.setJpaProperties(settings);
+        factory.afterPropertiesSet();
+        return factory;
+    }
+
     @AfterEach
-    void tearDown() {
-        if (emfBean != null) {
-            emfBean.destroy();
+    void tearDown() throws Exception {
+        try {
+            if (emfBean != null) emfBean.destroy();
+        } finally {
+            if (database != null) database.close();
         }
     }
 
@@ -541,42 +524,20 @@ class BulkJpaPersistenceTest {
 
     @Test
     void atomicSharedSingleConnectionHikariPoolDoesNotDeadlock() throws Exception {
-        String dbName = "bulk_single_" + UUID.randomUUID().toString().replace("-", "");
-        String jdbcUrl = "jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE";
-        JdbcDataSource setupDs = new JdbcDataSource();
-        setupDs.setURL(jdbcUrl);
-        setupDs.setUser("sa");
-        setupDs.setPassword("");
-        try (Connection conn = setupDs.getConnection(); Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE SCHEMA IF NOT EXISTS praxis_bulk");
-            stmt.execute("SET SCHEMA PUBLIC");
-            stmt.execute("CREATE TABLE public.single_pool_item ("
-                    + "id BIGINT PRIMARY KEY, version VARCHAR(32) NOT NULL, status VARCHAR(32) NOT NULL)");
-            stmt.execute("INSERT INTO public.single_pool_item (id, version, status) VALUES (1, 'v1', 'DRAFT')");
-        }
-        Flyway.configure()
-                .dataSource(setupDs)
-                .schemas("praxis_bulk")
-                .defaultSchema("praxis_bulk")
-                .createSchemas(false)
-                .locations("classpath:db/bulk/migration/h2")
-                .load()
-                .migrate();
+        new JdbcTemplate(database.ownerDataSource()).execute("CREATE TABLE " + database.domainSchema()
+                + ".single_pool_item (id BIGINT PRIMARY KEY, version VARCHAR(32) NOT NULL, status VARCHAR(32) NOT NULL)");
+        database.grantRuntimeDomainAccess();
 
-        HikariConfig config = new HikariConfig();
-        config.setJdbcUrl(jdbcUrl);
-        config.setUsername("sa");
-        config.setPassword("");
-        config.setMaximumPoolSize(1);
-        config.setConnectionTimeout(2000L);
-        HikariDataSource singlePool = new HikariDataSource(config);
-        try {
+        try (HikariDataSource singlePool = database.runtimePool(1)) {
+            assertThat(singlePool.getMaximumPoolSize()).isEqualTo(1);
             JdbcTemplate poolJdbc = new JdbcTemplate(singlePool);
+            poolJdbc.update("INSERT INTO single_pool_item (id, version, status) VALUES (1, 'v1', 'DRAFT')");
+            singlePool.setConnectionTimeout(2000L);
             DataSourceTransactionManager hostTx = new DataSourceTransactionManager(singlePool);
             JdbcBulkStore sharedStore = new JdbcBulkStore(
                     new NamedParameterJdbcTemplate(singlePool),
                     new DataSourceTransactionManager(singlePool),
-                    BulkSqlDialect.detect(singlePool, "praxis_bulk"),
+                    BulkSqlDialect.detect(singlePool, database.bulkSchema()),
                     mapper);
 
             PraxisBulkProperties poolProps = new PraxisBulkProperties();
@@ -606,7 +567,7 @@ class BulkJpaPersistenceTest {
                 }
                 @Override public String currentVersion(Long id) {
                     var versions = poolJdbc.queryForList(
-                            "SELECT version FROM public.single_pool_item WHERE id = ?", String.class, id);
+                            "SELECT version FROM single_pool_item WHERE id = ?", String.class, id);
                     return versions.isEmpty() ? null : versions.getFirst();
                 }
                 @Override public Candidate evaluate(
@@ -625,7 +586,7 @@ class BulkJpaPersistenceTest {
                 @Override public void update(
                         Long id, String expectedVersion, JsonNode candidate, ResourceMutationContext ctx) {
                     int updated = poolJdbc.update(
-                            "UPDATE public.single_pool_item SET status = ?, version = 'v2' WHERE id = ? AND version = ?",
+                            "UPDATE single_pool_item SET status = ?, version = 'v2' WHERE id = ? AND version = ?",
                             candidate.path("status").asText(), id, expectedVersion);
                     if (updated == 0) {
                         throw ResourceVersionPreconditionException.stale();
@@ -674,10 +635,8 @@ class BulkJpaPersistenceTest {
                     atomicCtx, new BulkConfirmationRequest(proposal.proposalId()), "single-pool-atomic");
             assertThat(exec.status()).isEqualTo(BulkExecutionStatus.COMPLETED);
             assertThat(exec.totals().confirmed()).isEqualTo(1);
-            assertThat(poolJdbc.queryForObject("SELECT status FROM public.single_pool_item WHERE id = 1", String.class))
+            assertThat(poolJdbc.queryForObject("SELECT status FROM single_pool_item WHERE id = 1", String.class))
                     .isEqualTo("APPROVED");
-        } finally {
-            singlePool.close();
         }
     }
 
@@ -696,14 +655,14 @@ class BulkJpaPersistenceTest {
     }
 
     private String statusInDb(long id) {
-        return jdbcTemplate.queryForObject("SELECT status FROM public.bulk_jpa_item WHERE id = ?", String.class, id);
+        return jdbcTemplate.queryForObject("SELECT status FROM bulk_jpa_item WHERE id = ?", String.class, id);
     }
 
     private String codeInDb(long id) {
-        return jdbcTemplate.queryForObject("SELECT code FROM public.bulk_jpa_item WHERE id = ?", String.class, id);
+        return jdbcTemplate.queryForObject("SELECT code FROM bulk_jpa_item WHERE id = ?", String.class, id);
     }
 
     private long versionInDb(long id) {
-        return jdbcTemplate.queryForObject("SELECT version FROM public.bulk_jpa_item WHERE id = ?", Long.class, id);
+        return jdbcTemplate.queryForObject("SELECT version FROM bulk_jpa_item WHERE id = ?", Long.class, id);
     }
 }

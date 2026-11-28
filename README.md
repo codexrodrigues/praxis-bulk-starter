@@ -29,6 +29,12 @@ praxis:
       fixed-delay: 5m
 ```
 
+## Validação e release
+
+O perfil Maven `ci-smoke-unit` executa os testes unitários e de composição Spring sem banco. A CI também executa os contratos Python de release. A prova de persistência é executada pelo operador fora do GitHub Actions em uma branch Neon PostgreSQL 17 dedicada. Ela cobre 18 métodos de JDBC, JPA, migração Flyway e concorrência.
+
+Antes do corte, um PR acrescenta o recibo da prova como única alteração sobre o commit da versão final. A tag aponta para o commit testado e referencia o commit do recibo. O workflow verifica esse vínculo antes de assinar e publicar os artefatos. [Guia de release](RELEASING.md) · [Política de Actions](ACTIONS-RELEASE-POLICY.md)
+
 ## Notas de versão
 
 ### 0.1.0-rc.3 (em preparação)

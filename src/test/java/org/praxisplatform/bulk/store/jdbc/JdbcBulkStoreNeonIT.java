@@ -8,7 +8,6 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import java.sql.Connection;
-import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -19,8 +18,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import org.flywaydb.core.Flyway;
-import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -35,6 +33,7 @@ import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.Idempot
 import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.IdempotentReplay;
 import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.ProposalAlreadyConsumed;
 import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.Reserved;
+import org.praxisplatform.bulk.test.NeonTestDatabase;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.bulk.BulkExecution;
 import org.praxisplatform.uischema.bulk.BulkExecutionMode;
@@ -51,53 +50,38 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
-@Tag("smoke")
-class JdbcBulkStoreH2Test {
+@Tag("neon")
+class JdbcBulkStoreNeonIT {
 
-    private static final String SCHEMA = "praxis_bulk";
-
+    private NeonTestDatabase database;
     private ObjectMapper mapper;
-    private JdbcDataSource dataSource;
     private JdbcBulkStore store;
 
     @BeforeEach
     void setUp() throws Exception {
+        database = NeonTestDatabase.open();
+        database.migrateBulk();
         mapper = JsonMapper.builder()
                 .addModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
                 .build();
-
-        String dbName = "praxis_bulk_h2_" + UUID.randomUUID().toString().replace("-", "");
-        dataSource = new JdbcDataSource();
-        dataSource.setURL("jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE");
-        dataSource.setUser("sa");
-        dataSource.setPassword("");
-
-        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE SCHEMA IF NOT EXISTS " + SCHEMA);
-            // Keep default schema on PUBLIC while Flyway and JdbcBulkStore operate explicitly in praxis_bulk.
-            stmt.execute("SET SCHEMA PUBLIC");
+        var dataSource = database.runtimeDataSource();
+        try (Connection runtime = dataSource.getConnection()) {
+            assertThat(runtime.getTransactionIsolation()).isEqualTo(Connection.TRANSACTION_READ_COMMITTED);
         }
+        BulkSqlDialect dialect = BulkSqlDialect.detect(dataSource, database.bulkSchema());
+        assertThat(dialect.vendor()).isEqualTo(BulkSqlDialect.Vendor.POSTGRESQL);
+        assertThat(dialect.table("praxis_bulk_proposal"))
+                .isEqualTo(database.bulkSchema() + ".praxis_bulk_proposal");
+        store = new JdbcBulkStore(new NamedParameterJdbcTemplate(dataSource),
+                new DataSourceTransactionManager(dataSource), dialect, mapper);
+    }
 
-        Flyway.configure()
-                .dataSource(dataSource)
-                .schemas(SCHEMA)
-                .defaultSchema(SCHEMA)
-                .createSchemas(false)
-                .locations("classpath:db/bulk/migration/h2")
-                .load()
-                .migrate();
-
-        BulkSqlDialect dialect = BulkSqlDialect.detect(dataSource, SCHEMA);
-        assertThat(dialect.vendor()).isEqualTo(BulkSqlDialect.Vendor.H2);
-        assertThat(dialect.table("praxis_bulk_proposal")).isEqualTo("praxis_bulk.praxis_bulk_proposal");
-
-        store = new JdbcBulkStore(
-                new NamedParameterJdbcTemplate(dataSource),
-                new DataSourceTransactionManager(dataSource),
-                dialect,
-                mapper
-        );
+    @AfterEach
+    void tearDown() throws Exception {
+        if (database != null) {
+            database.close();
+        }
     }
 
     @Test
@@ -447,7 +431,8 @@ class JdbcBulkStoreH2Test {
                 final int idx = i;
                 callables.add(() -> {
                     ready.countDown();
-                    start.await(5, TimeUnit.SECONDS);
+                    assertThat(start.await(10, TimeUnit.SECONDS))
+                            .as("all workers received the same start signal").isTrue();
                     return task.apply(idx);
                 });
             }
@@ -455,15 +440,18 @@ class JdbcBulkStoreH2Test {
             for (Callable<T> callable : callables) {
                 futures.add(pool.submit(callable));
             }
-            ready.await(5, TimeUnit.SECONDS);
+            assertThat(ready.await(10, TimeUnit.SECONDS))
+                    .as("all workers reached the start barrier").isTrue();
             start.countDown();
             List<T> results = new ArrayList<>(threads);
             for (Future<T> future : futures) {
-                results.add(future.get(10, TimeUnit.SECONDS));
+                results.add(future.get(60, TimeUnit.SECONDS));
             }
             return results;
         } finally {
             pool.shutdownNow();
+            assertThat(pool.awaitTermination(60, TimeUnit.SECONDS))
+                    .as("workers stopped before closing the runtime pool").isTrue();
         }
     }
 }

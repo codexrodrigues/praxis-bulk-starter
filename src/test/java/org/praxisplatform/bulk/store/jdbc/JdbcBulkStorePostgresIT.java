@@ -6,10 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-import com.zaxxer.hikari.HikariConfig;
-import com.zaxxer.hikari.HikariDataSource;
 import java.sql.Connection;
-import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,9 +17,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -37,6 +32,7 @@ import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.Idempot
 import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.IdempotentReplay;
 import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.ProposalAlreadyConsumed;
 import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.Reserved;
+import org.praxisplatform.bulk.test.NeonTestDatabase;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.bulk.BulkExecutionMode;
 import org.praxisplatform.uischema.bulk.BulkExecutionStatus;
@@ -51,75 +47,37 @@ import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
-@Tag("integration")
+@Tag("neon")
 class JdbcBulkStorePostgresIT {
 
-    private static final String BULK_SCHEMA = "praxis_bulk";
-    private static final String TENANT_SCHEMA = "tenant_alpha";
-
-    private HikariDataSource tenantRoutedDataSource;
+    private NeonTestDatabase database;
     private ObjectMapper mapper;
     private JdbcBulkStore store;
 
     @BeforeEach
     void setUp() throws Exception {
-        String url = readConfig("POSTGRES_TEST_URL");
-        Assumptions.assumeTrue(url != null && !url.isBlank(), "POSTGRES_TEST_URL not configured");
-        String user = readConfig("POSTGRES_TEST_USER", "praxis");
-        String password = readConfig("POSTGRES_TEST_PASSWORD", "praxis");
-
+        database = NeonTestDatabase.open();
+        database.migrateBulk();
         mapper = JsonMapper.builder()
                 .addModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
                 .build();
-
-        HikariConfig adminCfg = new HikariConfig();
-        adminCfg.setJdbcUrl(url);
-        adminCfg.setUsername(user);
-        adminCfg.setPassword(password);
-        adminCfg.setMaximumPoolSize(4);
-        try (HikariDataSource adminDs = new HikariDataSource(adminCfg)) {
-            try (Connection conn = adminDs.getConnection();
-                 Statement stmt = conn.createStatement()) {
-                stmt.execute("DROP SCHEMA IF EXISTS " + BULK_SCHEMA + " CASCADE");
-                stmt.execute("CREATE SCHEMA " + BULK_SCHEMA);
-                stmt.execute("CREATE SCHEMA IF NOT EXISTS " + TENANT_SCHEMA);
-            }
-
-            Flyway.configure()
-                    .dataSource(adminDs)
-                    .schemas(BULK_SCHEMA)
-                    .defaultSchema(BULK_SCHEMA)
-                    .createSchemas(false)
-                    .locations("classpath:db/bulk/migration/postgresql")
-                    .load()
-                    .migrate();
+        var dataSource = database.runtimeDataSource();
+        try (Connection runtime = dataSource.getConnection()) {
+            assertThat(runtime.getTransactionIsolation()).isEqualTo(Connection.TRANSACTION_READ_COMMITTED);
         }
-
-        // Simulate TenantSchemaRoutingDataSource switching PostgreSQL search_path away from praxis_bulk.
-        HikariConfig tenantCfg = new HikariConfig();
-        tenantCfg.setJdbcUrl(url);
-        tenantCfg.setUsername(user);
-        tenantCfg.setPassword(password);
-        tenantCfg.setMaximumPoolSize(10);
-        tenantCfg.setConnectionInitSql("SET search_path TO " + TENANT_SCHEMA);
-        tenantRoutedDataSource = new HikariDataSource(tenantCfg);
-
-        BulkSqlDialect dialect = BulkSqlDialect.detect(tenantRoutedDataSource, BULK_SCHEMA);
+        BulkSqlDialect dialect = BulkSqlDialect.detect(dataSource, database.bulkSchema());
         assertThat(dialect.vendor()).isEqualTo(BulkSqlDialect.Vendor.POSTGRESQL);
-
-        store = new JdbcBulkStore(
-                new NamedParameterJdbcTemplate(tenantRoutedDataSource),
-                new DataSourceTransactionManager(tenantRoutedDataSource),
-                dialect,
-                mapper
-        );
+        assertThat(dialect.table("praxis_bulk_proposal"))
+                .isEqualTo(database.bulkSchema() + ".praxis_bulk_proposal");
+        store = new JdbcBulkStore(new NamedParameterJdbcTemplate(dataSource),
+                new DataSourceTransactionManager(dataSource), dialect, mapper);
     }
 
     @AfterEach
-    void tearDown() {
-        if (tenantRoutedDataSource != null) {
-            tenantRoutedDataSource.close();
+    void tearDown() throws Exception {
+        if (database != null) {
+            database.close();
         }
     }
 
@@ -297,7 +255,8 @@ class JdbcBulkStorePostgresIT {
                 final int idx = i;
                 callables.add(() -> {
                     ready.countDown();
-                    start.await(5, TimeUnit.SECONDS);
+                    assertThat(start.await(10, TimeUnit.SECONDS))
+                            .as("all workers received the same start signal").isTrue();
                     return task.apply(idx);
                 });
             }
@@ -305,31 +264,18 @@ class JdbcBulkStorePostgresIT {
             for (Callable<T> callable : callables) {
                 futures.add(pool.submit(callable));
             }
-            ready.await(5, TimeUnit.SECONDS);
+            assertThat(ready.await(10, TimeUnit.SECONDS))
+                    .as("all workers reached the start barrier").isTrue();
             start.countDown();
             List<T> results = new ArrayList<>(threads);
             for (Future<T> future : futures) {
-                results.add(future.get(15, TimeUnit.SECONDS));
+                results.add(future.get(60, TimeUnit.SECONDS));
             }
             return results;
         } finally {
             pool.shutdownNow();
+            assertThat(pool.awaitTermination(60, TimeUnit.SECONDS))
+                    .as("workers stopped before closing the runtime pool").isTrue();
         }
-    }
-
-    private static String readConfig(String key) {
-        return readConfig(key, null);
-    }
-
-    private static String readConfig(String key, String fallback) {
-        String env = System.getenv(key);
-        if (env != null && !env.isBlank()) {
-            return env.trim();
-        }
-        String prop = System.getProperty(key);
-        if (prop != null && !prop.isBlank()) {
-            return prop.trim();
-        }
-        return fallback;
     }
 }
