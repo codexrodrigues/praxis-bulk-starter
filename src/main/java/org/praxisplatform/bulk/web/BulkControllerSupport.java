@@ -361,7 +361,12 @@ final class BulkControllerSupport {
             String operationId,
             String suffix
     ) {
-        if (bulkOperations != null) {
+        if (bulkOperations instanceof BatchCanonicalOperationResolver batchResolver) {
+            var resolved = batchResolver.resolveMvcOperationsByIds(List.of(operationId)).get(operationId);
+            if (resolved != null && resolved.operation() != null) {
+                return resolved.operation();
+            }
+        } else if (bulkOperations != null) {
             var resolved = bulkOperations.resolveByOperationId(operationId);
             if (resolved.isPresent()) {
                 return resolved.get();
@@ -470,7 +475,12 @@ final class BulkControllerSupport {
         Set<String> uniqueIds = new LinkedHashSet<>(operationIds);
         Map<String, CanonicalOperationRef> resolved = new LinkedHashMap<>();
         if (bulkOperations instanceof BatchCanonicalOperationResolver batchResolver) {
-            resolved.putAll(batchResolver.resolveByOperationIdsForScope(uniqueIds, null));
+            batchResolver.resolveMvcOperationsByIds(uniqueIds)
+                    .forEach((opId, mvcOp) -> {
+                        if (mvcOp != null && mvcOp.operation() != null) {
+                            resolved.put(opId, mvcOp.operation());
+                        }
+                    });
         } else if (bulkOperations != null) {
             for (String opId : uniqueIds) {
                 bulkOperations.resolveByOperationId(opId).ifPresent(ref -> resolved.put(opId, ref));
