@@ -367,8 +367,9 @@ final class BulkControllerSupport {
                 return resolved.get();
             }
         }
-        return new CanonicalOperationRef(
-                bulkGroup(controller), operationId, bulkResourceBasePath(controller) + suffix, "POST");
+        String basePath = bulkResourceBasePath(controller);
+        String group = resolveFallbackGroup(controller, bulkOperations, basePath);
+        return new CanonicalOperationRef(group, operationId, basePath + suffix, "POST");
     }
 
     private static PayloadAndLinks<BulkProposal> proposalPayload(
@@ -476,13 +477,38 @@ final class BulkControllerSupport {
                 bulkOperations.resolveByOperationId(opId).ifPresent(ref -> resolved.put(opId, ref));
             }
         }
-        String basePath = bulkResourceBasePath(controller);
-        String group = bulkGroup(controller);
+        String basePath = null;
+        String group = null;
         for (String opId : uniqueIds) {
-            resolved.computeIfAbsent(opId, id -> new CanonicalOperationRef(
-                    group, id, basePath + fallbackSuffixes.getOrDefault(id, ""), "GET"));
+            CanonicalOperationRef existing = resolved.get(opId);
+            if (existing != null) {
+                if (!"GET".equalsIgnoreCase(existing.method())) {
+                    throw new IllegalStateException("Bulk read link requires a GET operation: " + opId);
+                }
+                continue;
+            }
+            if (basePath == null) {
+                basePath = bulkResourceBasePath(controller);
+                group = resolveFallbackGroup(controller, bulkOperations, basePath);
+            }
+            resolved.put(opId, new CanonicalOperationRef(
+                    group, opId, basePath + fallbackSuffixes.getOrDefault(opId, ""), "GET"));
         }
         return resolved;
+    }
+
+    private static String resolveFallbackGroup(
+            Object controller,
+            CanonicalOperationResolver bulkOperations,
+            String basePath
+    ) {
+        if (bulkOperations != null && basePath != null && !basePath.isBlank()) {
+            String resolvedGroup = bulkOperations.resolveGroup(basePath);
+            if (resolvedGroup != null && !resolvedGroup.isBlank()) {
+                return resolvedGroup.trim();
+            }
+        }
+        return bulkGroup(controller);
     }
 
     private static Link readLink(
