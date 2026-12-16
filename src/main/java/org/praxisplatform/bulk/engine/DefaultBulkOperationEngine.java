@@ -329,6 +329,10 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     null,
                     Map.of()
             ));
+            ResourceCommandMessage commonFieldFailure = findCommonFieldValidationFailure(storedItems);
+            if (commonFieldFailure != null) {
+                proposalDiagnostics.add(commonFieldFailure);
+            }
         }
 
         BulkProposalTotals totals = new BulkProposalTotals(targetCount, targetCount, executableCount, blockedCount);
@@ -1076,6 +1080,32 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         return bindingResolver.resolve(resourceKey)
                 .orElseThrow(() -> BulkExecutionException.unavailable(
                         "No BulkResourceBinding registered for resourceKey: " + resourceKey));
+    }
+
+    private static ResourceCommandMessage findCommonFieldValidationFailure(List<StoredBulkProposalItem> storedItems) {
+        ResourceCommandMessage shared = null;
+        for (StoredBulkProposalItem item : storedItems) {
+            if (item.decision() != BulkProposalItemResult.Decision.BLOCKED) {
+                continue;
+            }
+            List<ResourceCommandMessage> diagnostics = item.diagnostics();
+            if (diagnostics == null || diagnostics.isEmpty()) {
+                return null;
+            }
+            ResourceCommandMessage first = diagnostics.getFirst();
+            if (first == null
+                    || first.category() != ResourceCommandErrorCategory.VALIDATION
+                    || first.code() == null
+                    || !first.code().startsWith("BULK_FIELD_")) {
+                return null;
+            }
+            if (shared == null) {
+                shared = first;
+            } else if (!Objects.equals(shared, first)) {
+                return null;
+            }
+        }
+        return shared;
     }
 
     private static void validateChangesAllowlist(
