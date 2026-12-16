@@ -160,6 +160,129 @@ class DefaultBulkOperationEngineUnitTest {
         }
     }
 
+    @Test
+    void structuredBulkFieldChangeValidationTranslatesWithSanitizedFieldMetadataAndSummarizesUniformProposal() throws Exception {
+        var translator = new DefaultBulkDiagnosticTranslator();
+        var context = ctx("hr.items", "hr.items.bulk.update", BulkMode.UNIFORM_UPDATE, ActionCollectionAtomicity.PER_ITEM);
+
+        var typeMismatch = new org.praxisplatform.uischema.bulk.BulkFieldChangeValidationException(
+                org.praxisplatform.uischema.bulk.BulkFieldChangeValidationException.Reason.INVALID_TYPE,
+                "grupoFundamentacaoId",
+                "Bulk field 'grupoFundamentacaoId' has an invalid value type.",
+                new IllegalArgumentException("Cannot coerce String value (\"[object Object]\") to Long in SecretDto")
+        );
+        var translated = translator.translate(context, new IllegalStateException("wrapper", typeMismatch));
+        assertThat(translated.itemStatus()).isEqualTo(BulkItemStatus.INVALID);
+        assertThat(translated.message().category()).isEqualTo(ResourceCommandErrorCategory.VALIDATION);
+        assertThat(translated.message().code()).isEqualTo("BULK_FIELD_INVALID_TYPE");
+        assertThat(translated.message().message()).isEqualTo("Field 'grupoFundamentacaoId' has an invalid value type.");
+        assertThat(translated.message().target()).isNull();
+        assertThat(translated.message().metadata()).isEmpty();
+        assertThat(mapper.valueToTree(translated.message()).toString()).doesNotContain("SecretDto", "[object Object]");
+
+        // Legacy 1-arg constructor remains sanitized without echoing raw message
+        var legacy = translator.translate(context,
+                new org.praxisplatform.uischema.bulk.BulkFieldChangeValidationException("private raw message"));
+        assertThat(legacy.message().code()).isEqualTo("BULK_TARGET_INVALID");
+        assertThat(legacy.message().message()).isEqualTo("Invalid bulk target input.");
+        assertThat(legacy.message().metadata()).isEmpty();
+
+        // Uniform evaluation where all blocked items fail with the same BULK_FIELD_* validation surfaces it on proposal.diagnostics
+        Fixture f = new Fixture(BulkIdentityCodecs.longs(), sampleEditableFields());
+        f.records.put(1L, new DomainRecord(1L, "v1", "DRAFT", 10));
+        f.records.put(2L, new DomainRecord(2L, "v1", "DRAFT", 10));
+        BulkResourceBinding<Long, Object> failingBinding = new BulkResourceBinding<>(
+                "hr.items",
+                new BulkDomainResourceAdapter<Long, Object>() {
+                    @Override public Object readFilter(JsonNode filterNode) { return filterNode; }
+                    @Override public List<Long> selectBulkIdentities(Object filter, Collection<Long> include, Collection<Long> exclude, int limit) {
+                        return List.of(1L, 2L);
+                    }
+                    @Override public String currentVersion(Long id) { return "v1"; }
+                    @Override public Candidate evaluate(Long id, String expectedVersion, List<BulkFieldChange> changes,
+                                                        org.praxisplatform.uischema.service.base.ResourceMutationContext ctx,
+                                                        BulkEditableFields editableFields) {
+                        throw typeMismatch;
+                    }
+                    @Override public void update(Long id, String expectedVersion, JsonNode plan,
+                                                 org.praxisplatform.uischema.service.base.ResourceMutationContext ctx) {}
+                },
+                (BulkIdentityCodec) BulkIdentityCodecs.longs(),
+                sampleEditableFields(),
+                Map.of(),
+                Map.of()
+        );
+        SpringSyncBulkExecutor syncExec = new SpringSyncBulkExecutor(
+                f.txManager, f.store, f.store, new BulkAuthorizationGuard() {}, translator, f.properties);
+        DefaultBulkOperationEngine engine = new DefaultBulkOperationEngine(
+                f.store, f.store, key -> Optional.of(failingBinding),
+                new BulkTenantScopeResolver() {
+                    @Override public String currentTenantScope() { return "default"; }
+                    @Override public String currentActor() { return "alice"; }
+                },
+                new BulkAuthorizationGuard() {},
+                new DefaultBulkIntentRedactor(mapper),
+                translator,
+                List.of(syncExec),
+                f.txManager,
+                f.properties,
+                mapper,
+                null,
+                BulkMetricsRecorder.NOOP
+        );
+        BulkProposal proposal = engine.evaluateUniform(
+                context,
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                                List.of(new BulkTarget<>("1", "v1"), new BulkTarget<>("2", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("DONE")))
+                )
+        );
+        assertThat(proposal.status()).isEqualTo(BulkProposalStatus.BLOCKED);
+        assertThat(proposal.diagnostics()).hasSize(2);
+        assertThat(proposal.diagnostics().get(0).code()).isEqualTo("BULK_PROPOSAL_HAS_BLOCKED_TARGETS");
+        assertThat(proposal.diagnostics().get(1).code()).isEqualTo("BULK_FIELD_INVALID_TYPE");
+        assertThat(proposal.diagnostics().get(1).message())
+                .isEqualTo("Field 'grupoFundamentacaoId' has an invalid value type.");
+
+        // Mixed failures (1 field validation + 1 unauthorized target) must NOT promote item details to proposal.diagnostics
+        BulkAuthorizationGuard denySecondGuard = new BulkAuthorizationGuard() {
+            @Override public boolean isTargetAllowed(BulkOperationContext c, Object targetId) {
+                return !Long.valueOf(2L).equals(targetId);
+            }
+        };
+        DefaultBulkOperationEngine mixedEngine = new DefaultBulkOperationEngine(
+                f.store, f.store, key -> Optional.of(failingBinding),
+                new BulkTenantScopeResolver() {
+                    @Override public String currentTenantScope() { return "default"; }
+                    @Override public String currentActor() { return "alice"; }
+                },
+                denySecondGuard,
+                new DefaultBulkIntentRedactor(mapper),
+                translator,
+                List.of(syncExec),
+                f.txManager,
+                f.properties,
+                mapper,
+                null,
+                BulkMetricsRecorder.NOOP
+        );
+        BulkProposal mixedProposal = mixedEngine.evaluateUniform(
+                context,
+                new BulkUniformEvaluationRequest<>(
+                        BulkExecutionMode.SYNC,
+                        new BulkSelection<>(BulkSelectionMode.EXPLICIT,
+                                List.of(new BulkTarget<>("1", "v1"), new BulkTarget<>("2", "v1")), null, null),
+                        List.of(BulkFieldChange.set("status", mapper.getNodeFactory().textNode("DONE")))
+                )
+        );
+        assertThat(mixedProposal.status()).isEqualTo(BulkProposalStatus.BLOCKED);
+        assertThat(mixedProposal.diagnostics())
+                .extracting(org.praxisplatform.uischema.command.ResourceCommandMessage::code)
+                .containsExactly("BULK_PROPOSAL_HAS_BLOCKED_TARGETS");
+    }
+
     private static HttpServerErrorException clientOutage() {
         var headers = new HttpHeaders();
         headers.set("X-Policy-Trace", "private header");

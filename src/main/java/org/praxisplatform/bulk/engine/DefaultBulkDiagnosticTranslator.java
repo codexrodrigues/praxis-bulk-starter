@@ -13,6 +13,7 @@ import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
 import org.praxisplatform.rules.contract.RuleDecision;
 import org.praxisplatform.rules.violation.PraxisRuleViolationException;
 import org.praxisplatform.rules.violation.SlotViolationDetail;
+import org.praxisplatform.uischema.bulk.BulkFieldChangeValidationException;
 import org.praxisplatform.uischema.bulk.BulkItemStatus;
 import org.praxisplatform.uischema.command.ResourceCommandErrorCategory;
 import org.praxisplatform.uischema.command.ResourceCommandMessage;
@@ -170,6 +171,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     )
             );
         }
+        if (root instanceof BulkFieldChangeValidationException fieldEx) {
+            return translateFieldChangeValidation(fieldEx);
+        }
         if (root instanceof IllegalArgumentException) {
             return new TranslatedFailure(
                     BulkItemStatus.INVALID,
@@ -192,6 +196,49 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                         Map.of()
                 )
         );
+    }
+
+    private TranslatedFailure translateFieldChangeValidation(BulkFieldChangeValidationException ex) {
+        String field = ex.field();
+        String code = nonBlank(ex.errorCode(), "BULK_TARGET_INVALID");
+        return new TranslatedFailure(
+                BulkItemStatus.INVALID,
+                new ResourceCommandMessage(
+                        ResourceCommandErrorCategory.VALIDATION,
+                        code,
+                        formatFieldValidationMessage(ex.reason(), field),
+                        null,
+                        Map.of()
+                )
+        );
+    }
+
+    private static String formatFieldValidationMessage(
+            BulkFieldChangeValidationException.Reason reason,
+            String field
+    ) {
+        if (reason == null) {
+            return "Invalid bulk target input.";
+        }
+        return switch (reason) {
+            case EMPTY_CHANGES -> "At least one bulk field change is required.";
+            case NULL_CHANGE -> "Bulk field changes must not contain null entries.";
+            case DUPLICATE_FIELD -> field != null
+                    ? "Field '" + field + "' was provided more than once."
+                    : "Bulk field changes must not repeat fields.";
+            case NOT_WRITABLE -> field != null
+                    ? "Field '" + field + "' is not writable in this bulk operation."
+                    : "Bulk field is not writable.";
+            case NOT_CLEARABLE -> field != null
+                    ? "Field '" + field + "' cannot be cleared in this bulk operation."
+                    : "Bulk field cannot be cleared.";
+            case INVALID_TYPE -> field != null
+                    ? "Field '" + field + "' has an invalid value type."
+                    : "Bulk field value has an invalid type.";
+            case INVALID_VALUE -> field != null
+                    ? "Field '" + field + "' has an invalid value."
+                    : "Bulk field value is invalid.";
+        };
     }
 
     private TranslatedFailure translateBulkExecutionException(BulkExecutionException ex) {
@@ -375,7 +422,8 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 || isInstance(ex, JPA_ENTITY_NOT_FOUND)
                 || ex instanceof ResponseStatusException
                 || ex instanceof RestClientResponseException
-                || ex instanceof ConstraintViolationException;
+                || ex instanceof ConstraintViolationException
+                || ex instanceof BulkFieldChangeValidationException;
     }
 
     private static String formatConstraintViolations(ConstraintViolationException ex) {
