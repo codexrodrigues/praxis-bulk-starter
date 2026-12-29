@@ -1,0 +1,138 @@
+package org.praxisplatform.bulk.engine;
+
+import java.util.Locale;
+import java.util.Objects;
+import org.jspecify.annotations.Nullable;
+import org.springframework.context.MessageSource;
+import org.springframework.context.i18n.LocaleContext;
+import org.springframework.context.i18n.LocaleContextHolder;
+import org.springframework.context.support.ResourceBundleMessageSource;
+
+/**
+ * Thread-safe message resolver backing native localization of bulk proposals, executions, and
+ * diagnostic failures.
+ *
+ * <p>Reads the active request locale from {@link LocaleContextHolder#getLocaleContext()} (never
+ * {@link LocaleContextHolder#getLocale()}, which silently falls back to the JVM default locale)
+ * and falls back explicitly to {@code defaultLocale} ({@code praxis.bulk.i18n.default-locale},
+ * defaulting to {@link Locale#ENGLISH}).</p>
+ */
+public final class BulkMessageResolver {
+
+    /** Classpath resource bundle basename shipped by {@code praxis-bulk-starter}. */
+    public static final String DEFAULT_BASENAME = "messages/praxis-bulk";
+
+    private static final BulkMessageResolver DEFAULTS =
+            new BulkMessageResolver(createDefaultMessageSource(), null, Locale.ENGLISH);
+
+    private final MessageSource bulkMessageSource;
+    private final @Nullable MessageSource hostOverrideMessageSource;
+    private final Locale defaultLocale;
+
+    /**
+     * Creates a resolver backed by {@code bulkMessageSource} and an optional host override.
+     *
+     * @param bulkMessageSource starter message source (must not be {@code null})
+     * @param hostOverrideMessageSource optional host-provided {@link MessageSource} checked first
+     * @param defaultLocale explicit fallback locale when no request {@link LocaleContext} is active
+     */
+    public BulkMessageResolver(
+            MessageSource bulkMessageSource,
+            @Nullable MessageSource hostOverrideMessageSource,
+            @Nullable Locale defaultLocale
+    ) {
+        this.bulkMessageSource = Objects.requireNonNull(bulkMessageSource, "bulkMessageSource is required");
+        this.hostOverrideMessageSource = hostOverrideMessageSource == bulkMessageSource
+                ? null
+                : hostOverrideMessageSource;
+        this.defaultLocale = defaultLocale == null ? Locale.ENGLISH : defaultLocale;
+    }
+
+    /** Returns a shared default resolver configured for {@link Locale#ENGLISH}. */
+    public static BulkMessageResolver defaults() {
+        return DEFAULTS;
+    }
+
+    /**
+     * Creates the canonical UTF-8 {@link ResourceBundleMessageSource} pointing at
+     * {@value #DEFAULT_BASENAME} with {@code fallbackToSystemLocale = false}.
+     */
+    public static MessageSource createDefaultMessageSource() {
+        ResourceBundleMessageSource source = new ResourceBundleMessageSource();
+        source.setBasename(DEFAULT_BASENAME);
+        source.setDefaultEncoding("UTF-8");
+        source.setFallbackToSystemLocale(false);
+        source.setUseCodeAsDefaultMessage(false);
+        return source;
+    }
+
+    /** Returns the explicit fallback locale used when no {@link LocaleContext} is bound. */
+    public Locale defaultLocale() {
+        return defaultLocale;
+    }
+
+    /** Resolves the active locale from {@link LocaleContextHolder#getLocaleContext()} or {@link #defaultLocale()}. */
+    public Locale resolveLocale() {
+        LocaleContext context = LocaleContextHolder.getLocaleContext();
+        if (context != null && context.getLocale() != null) {
+            return context.getLocale();
+        }
+        return defaultLocale;
+    }
+
+    /**
+     * Resolves a localized message key without arguments.
+     *
+     * @param code message key
+     * @param fallback fallback text returned if the key is missing from all sources
+     * @return localized message
+     */
+    public String resolve(String code, String fallback) {
+        return resolve(code, null, fallback);
+    }
+
+    /**
+     * Resolves a localized message key with optional {@link java.text.MessageFormat} arguments.
+     *
+     * @param code message key
+     * @param args optional message arguments
+     * @param fallback fallback text returned if the key is missing from all sources
+     * @return localized message
+     */
+    public String resolve(String code, @Nullable Object[] args, String fallback) {
+        Locale locale = resolveLocale();
+        if (hostOverrideMessageSource != null) {
+            String hostResolved = hostOverrideMessageSource.getMessage(code, args, null, locale);
+            if (hostResolved != null && !hostResolved.isBlank() && !hostResolved.equals(code)) {
+                return hostResolved;
+            }
+        }
+        String resolved = bulkMessageSource.getMessage(code, args, fallback, locale);
+        return (resolved == null || resolved.isBlank()) ? fallback : resolved;
+    }
+
+    /**
+     * Formats the canonical blocked-targets summary message for a bulk proposal.
+     *
+     * @param blockedCount number of blocked targets
+     * @param targetCount total number of evaluated targets
+     * @return localized summary sentence
+     */
+    public String resolveBlockedTargetsSummary(long blockedCount, long targetCount) {
+        if (blockedCount == 1L && targetCount == 1L) {
+            return resolve(
+                    "praxis.bulk.proposal.summary.blocked.single",
+                    "1 of 1 selected target failed evaluation.");
+        }
+        if (blockedCount == 1L && targetCount > 1L) {
+            return resolve(
+                    "praxis.bulk.proposal.summary.blocked.oneOfMany",
+                    new Object[]{targetCount},
+                    "1 of " + targetCount + " selected targets failed evaluation.");
+        }
+        return resolve(
+                "praxis.bulk.proposal.summary.blocked",
+                new Object[]{blockedCount, targetCount},
+                blockedCount + " of " + targetCount + " selected targets failed evaluation.");
+    }
+}

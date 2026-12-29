@@ -2,7 +2,9 @@ package org.praxisplatform.bulk.autoconfig;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -19,6 +21,7 @@ public class PraxisBulkProperties {
 
     private boolean enabled = true;
     private StoreMode store = StoreMode.JDBC;
+    private BulkSqlDialect.Vendor dialect;
     private String schema = "";
     private int defaultMaxTargets = 200;
     private int atomicMaxTargets = 50;
@@ -40,12 +43,17 @@ public class PraxisBulkProperties {
     private FlywayProperties flyway = new FlywayProperties();
     private DataSourceProperties datasource = new DataSourceProperties();
     private MaintenanceProperties maintenance = new MaintenanceProperties();
+    private I18nProperties i18n = new I18nProperties();
+    private AutoBindingProperties autoBinding = new AutoBindingProperties();
 
     public boolean isEnabled() { return enabled; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
 
     public StoreMode getStore() { return store; }
     public void setStore(StoreMode store) { this.store = store == null ? StoreMode.JDBC : store; }
+
+    public BulkSqlDialect.Vendor getDialect() { return dialect; }
+    public void setDialect(BulkSqlDialect.Vendor dialect) { this.dialect = dialect; }
 
     public String getSchema() { return schema; }
     public void setSchema(String schema) { this.schema = schema == null ? "" : schema.trim(); }
@@ -190,6 +198,32 @@ public class PraxisBulkProperties {
     public MaintenanceProperties getMaintenance() { return maintenance; }
     public void setMaintenance(MaintenanceProperties maintenance) {
         this.maintenance = maintenance == null ? new MaintenanceProperties() : maintenance;
+    }
+
+    public I18nProperties getI18n() { return i18n; }
+    public void setI18n(I18nProperties i18n) {
+        this.i18n = i18n == null ? new I18nProperties() : i18n;
+    }
+
+    public AutoBindingProperties getAutoBinding() { return autoBinding; }
+    public void setAutoBinding(AutoBindingProperties autoBinding) {
+        this.autoBinding = autoBinding == null ? new AutoBindingProperties() : autoBinding;
+    }
+
+    public static class I18nProperties {
+        private Locale defaultLocale = Locale.ENGLISH;
+
+        public Locale getDefaultLocale() { return defaultLocale; }
+        public void setDefaultLocale(Locale defaultLocale) {
+            this.defaultLocale = defaultLocale == null ? Locale.ENGLISH : defaultLocale;
+        }
+    }
+
+    public static class AutoBindingProperties {
+        private boolean enabled = true;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
     }
 
     public static class MaintenanceProperties {

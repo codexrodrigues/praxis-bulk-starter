@@ -96,6 +96,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
     private final ObjectMapper mapper;
     private final ApplicationEventPublisher eventPublisher;
     private final BulkMetricsRecorder metricsRecorder;
+    private final BulkMessageResolver messageResolver;
     private final String ownerInstanceId;
 
     public DefaultBulkOperationEngine(
@@ -113,6 +114,40 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             ApplicationEventPublisher eventPublisher,
             BulkMetricsRecorder metricsRecorder
     ) {
+        this(
+                proposalStore,
+                executionStore,
+                bindingResolver,
+                tenantScopeResolver,
+                authorizationGuard,
+                intentRedactor,
+                diagnosticTranslator,
+                executors,
+                hostTransactionManager,
+                properties,
+                mapper,
+                eventPublisher,
+                metricsRecorder,
+                BulkMessageResolver.defaults()
+        );
+    }
+
+    public DefaultBulkOperationEngine(
+            BulkProposalStore proposalStore,
+            BulkExecutionStore executionStore,
+            BulkResourceBindingResolver bindingResolver,
+            BulkTenantScopeResolver tenantScopeResolver,
+            BulkAuthorizationGuard authorizationGuard,
+            BulkIntentRedactor intentRedactor,
+            BulkDiagnosticTranslator diagnosticTranslator,
+            List<BulkExecutor> executors,
+            PlatformTransactionManager hostTransactionManager,
+            PraxisBulkProperties properties,
+            ObjectMapper mapper,
+            ApplicationEventPublisher eventPublisher,
+            BulkMetricsRecorder metricsRecorder,
+            BulkMessageResolver messageResolver
+    ) {
         this.proposalStore = Objects.requireNonNull(proposalStore, "proposalStore");
         this.executionStore = Objects.requireNonNull(executionStore, "executionStore");
         this.bindingResolver = Objects.requireNonNull(bindingResolver, "bindingResolver");
@@ -126,6 +161,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         this.mapper = Objects.requireNonNull(mapper, "mapper");
         this.eventPublisher = eventPublisher;
         this.metricsRecorder = metricsRecorder == null ? BulkMetricsRecorder.NOOP : metricsRecorder;
+        this.messageResolver = messageResolver == null ? BulkMessageResolver.defaults() : messageResolver;
         this.ownerInstanceId = (properties.getInstanceId() != null && !properties.getInstanceId().isBlank())
                 ? properties.getInstanceId()
                 : "bulk-" + UUID.randomUUID();
@@ -317,7 +353,9 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             proposalDiagnostics.add(new ResourceCommandMessage(
                     ResourceCommandErrorCategory.VALIDATION,
                     "BULK_EMPTY_SELECTION",
-                    "Selection matched no targets.",
+                    messageResolver.resolve(
+                            "praxis.bulk.proposal.summary.empty",
+                            "Selection matched no targets."),
                     null,
                     Map.of()
             ));
@@ -325,7 +363,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             proposalDiagnostics.add(new ResourceCommandMessage(
                     ResourceCommandErrorCategory.VALIDATION,
                     "BULK_PROPOSAL_HAS_BLOCKED_TARGETS",
-                    blockedCount + " of " + targetCount + " selected targets failed evaluation.",
+                    messageResolver.resolveBlockedTargetsSummary(blockedCount, targetCount),
                     null,
                     Map.of()
             ));
@@ -635,8 +673,14 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             }
             return diagnosticTranslator.translate(context, failure).message();
         }
-        return new ResourceCommandMessage(ResourceCommandErrorCategory.PERMISSION, "BULK_TARGET_UNAVAILABLE",
-                "Target is unavailable or not authorized for this bulk operation.", null, Map.of());
+        return new ResourceCommandMessage(
+                ResourceCommandErrorCategory.PERMISSION,
+                "BULK_TARGET_UNAVAILABLE",
+                messageResolver.resolve(
+                        "praxis.bulk.error.target.unavailable",
+                        "Target is unavailable or not authorized for this bulk operation."),
+                null,
+                Map.of());
     }
 
     @Override
@@ -823,7 +867,9 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     List.of(new ResourceCommandMessage(
                             ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
                             "BULK_EXECUTION_INTERRUPTED",
-                            "Bulk execution failed unexpectedly; reconciliation required.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.execution.summary.interrupted",
+                                    "Bulk execution failed unexpectedly; reconciliation required."),
                             null,
                             Map.of()
                     )),

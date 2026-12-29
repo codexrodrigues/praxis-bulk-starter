@@ -1,8 +1,10 @@
 package org.praxisplatform.bulk.engine;
 
 import jakarta.validation.ConstraintViolationException;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -10,6 +12,7 @@ import java.util.stream.Collectors;
 import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkOperationContext;
 import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
+import org.praxisplatform.bulk.spi.BulkDomainExceptionTranslator;
 import org.praxisplatform.rules.contract.RuleDecision;
 import org.praxisplatform.rules.violation.PraxisRuleViolationException;
 import org.praxisplatform.rules.violation.SlotViolationDetail;
@@ -18,6 +21,7 @@ import org.praxisplatform.uischema.bulk.BulkItemStatus;
 import org.praxisplatform.uischema.command.ResourceCommandErrorCategory;
 import org.praxisplatform.uischema.command.ResourceCommandMessage;
 import org.praxisplatform.uischema.concurrency.ResourceVersionPreconditionException;
+import org.praxisplatform.uischema.spi.PraxisContributorComposer;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.dao.PessimisticLockingFailureException;
@@ -50,8 +54,38 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
     private static final Class<?> HIBERNATE_PROPERTY_VALUE =
             loadOptionalClass("org.hibernate.PropertyValueException");
 
+    private final BulkMessageResolver messageResolver;
+    private final List<BulkDomainExceptionTranslator> domainTranslators;
+
+    /** Creates a default translator using English fallback messages and no custom domain translators. */
+    public DefaultBulkDiagnosticTranslator() {
+        this(BulkMessageResolver.defaults(), List.of());
+    }
+
+    /**
+     * Creates a localized translator backed by {@code messageResolver} and optional ordered
+     * {@link BulkDomainExceptionTranslator} contributors.
+     *
+     * @param messageResolver message resolver (defaults to {@link BulkMessageResolver#defaults()} when {@code null})
+     * @param domainTranslators optional custom domain exception translators (ordered stably via {@link PraxisContributorComposer})
+     */
+    public DefaultBulkDiagnosticTranslator(
+            BulkMessageResolver messageResolver,
+            Collection<BulkDomainExceptionTranslator> domainTranslators
+    ) {
+        this.messageResolver = messageResolver == null ? BulkMessageResolver.defaults() : messageResolver;
+        this.domainTranslators = PraxisContributorComposer.composeOrdered(domainTranslators);
+    }
+
     @Override
     public TranslatedFailure translate(BulkOperationContext context, Throwable error) {
+        Objects.requireNonNull(error, "error");
+        for (BulkDomainExceptionTranslator translator : domainTranslators) {
+            TranslatedFailure custom = translator.translate(context, error);
+            if (custom != null) {
+                return custom;
+            }
+        }
         Throwable root = unwrap(error);
         if (root instanceof ResourceVersionPreconditionException precondition) {
             boolean preconditionFailed = precondition.status() == HttpStatus.PRECONDITION_FAILED;
@@ -62,7 +96,13 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                                     ? ResourceCommandErrorCategory.PRECONDITION
                                     : ResourceCommandErrorCategory.VALIDATION,
                             preconditionFailed ? "BULK_VERSION_CONFLICT" : "BULK_PRECONDITION_REQUIRED",
-                            nonBlank(precondition.getMessage(), "Resource version changed before confirmation."),
+                            preconditionFailed
+                                    ? messageResolver.resolve(
+                                            "praxis.bulk.error.version.conflict",
+                                            "Resource version changed before confirmation.")
+                                    : messageResolver.resolve(
+                                            "praxis.bulk.error.precondition.required",
+                                            "A valid resource version precondition (ETag) is required for this operation."),
                             null,
                             Map.of()
                     )
@@ -76,7 +116,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.PRECONDITION,
                             "BULK_VERSION_CONFLICT",
-                            "Resource version changed concurrently.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.version.conflict.concurrent",
+                                    "Resource version changed concurrently."),
                             null,
                             Map.of()
                     )
@@ -90,7 +132,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
                             "BULK_DATA_INTEGRITY_CONFLICT",
-                            "Operation conflicts with database integrity constraints.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.data.integrity",
+                                    "Operation conflicts with database integrity constraints."),
                             null,
                             Map.of()
                     )
@@ -104,7 +148,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
                             "BULK_LOCK_CONFLICT",
-                            "Target resource is locked concurrently.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.lock.conflict",
+                                    "Target resource is locked concurrently."),
                             null,
                             Map.of()
                     )
@@ -116,7 +162,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.UNAVAILABLE,
                             "BULK_UNIT_DEADLINE_EXCEEDED",
-                            "Target processing exceeded unit deadline.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.unit.deadline",
+                                    "Target processing exceeded unit deadline."),
                             null,
                             Map.of()
                     )
@@ -128,7 +176,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.PERMISSION,
                             "BULK_TARGET_UNAVAILABLE",
-                            "Target is not authorized for this operation.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.target.unauthorized",
+                                    "Target is not authorized for this operation."),
                             null,
                             Map.of()
                     )
@@ -150,7 +200,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.NOT_FOUND,
                             "BULK_TARGET_NOT_FOUND",
-                            "Target resource was not found.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.target.not.found",
+                                    "Target resource was not found."),
                             null,
                             Map.of()
                     )
@@ -180,7 +232,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.VALIDATION,
                             "BULK_TARGET_INVALID",
-                            "Invalid bulk target input.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.target.invalid",
+                                    "Invalid bulk target input."),
                             null,
                             Map.of()
                     )
@@ -191,7 +245,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 new ResourceCommandMessage(
                         ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
                         "BULK_TARGET_INVALID",
-                        "Target could not be processed.",
+                        messageResolver.resolve(
+                                "praxis.bulk.error.target.unexpected",
+                                "Target could not be processed."),
                         null,
                         Map.of()
                 )
@@ -213,31 +269,60 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
         );
     }
 
-    private static String formatFieldValidationMessage(
+    private String formatFieldValidationMessage(
             BulkFieldChangeValidationException.Reason reason,
             String field
     ) {
         if (reason == null) {
-            return "Invalid bulk target input.";
+            return messageResolver.resolve("praxis.bulk.error.target.invalid", "Invalid bulk target input.");
         }
         return switch (reason) {
-            case EMPTY_CHANGES -> "At least one bulk field change is required.";
-            case NULL_CHANGE -> "Bulk field changes must not contain null entries.";
+            case EMPTY_CHANGES -> messageResolver.resolve(
+                    "praxis.bulk.error.field.empty.changes",
+                    "At least one bulk field change is required.");
+            case NULL_CHANGE -> messageResolver.resolve(
+                    "praxis.bulk.error.field.null.change",
+                    "Bulk field changes must not contain null entries.");
             case DUPLICATE_FIELD -> field != null
-                    ? "Field '" + field + "' was provided more than once."
-                    : "Bulk field changes must not repeat fields.";
+                    ? messageResolver.resolve(
+                            "praxis.bulk.error.field.duplicate.named",
+                            new Object[]{field},
+                            "Field '" + field + "' was provided more than once.")
+                    : messageResolver.resolve(
+                            "praxis.bulk.error.field.duplicate",
+                            "Bulk field changes must not repeat fields.");
             case NOT_WRITABLE -> field != null
-                    ? "Field '" + field + "' is not writable in this bulk operation."
-                    : "Bulk field is not writable.";
+                    ? messageResolver.resolve(
+                            "praxis.bulk.error.field.not.writable.named",
+                            new Object[]{field},
+                            "Field '" + field + "' is not writable in this bulk operation.")
+                    : messageResolver.resolve(
+                            "praxis.bulk.error.field.not.writable",
+                            "Bulk field is not writable.");
             case NOT_CLEARABLE -> field != null
-                    ? "Field '" + field + "' cannot be cleared in this bulk operation."
-                    : "Bulk field cannot be cleared.";
+                    ? messageResolver.resolve(
+                            "praxis.bulk.error.field.not.clearable.named",
+                            new Object[]{field},
+                            "Field '" + field + "' cannot be cleared in this bulk operation.")
+                    : messageResolver.resolve(
+                            "praxis.bulk.error.field.not.clearable",
+                            "Bulk field cannot be cleared.");
             case INVALID_TYPE -> field != null
-                    ? "Field '" + field + "' has an invalid value type."
-                    : "Bulk field value has an invalid type.";
+                    ? messageResolver.resolve(
+                            "praxis.bulk.error.field.invalid.type.named",
+                            new Object[]{field},
+                            "Field '" + field + "' has an invalid value type.")
+                    : messageResolver.resolve(
+                            "praxis.bulk.error.field.invalid.type",
+                            "Bulk field value has an invalid type.");
             case INVALID_VALUE -> field != null
-                    ? "Field '" + field + "' has an invalid value."
-                    : "Bulk field value is invalid.";
+                    ? messageResolver.resolve(
+                            "praxis.bulk.error.field.invalid.value.named",
+                            new Object[]{field},
+                            "Field '" + field + "' has an invalid value.")
+                    : messageResolver.resolve(
+                            "praxis.bulk.error.field.invalid.value",
+                            "Bulk field value is invalid.");
         };
     }
 
@@ -249,7 +334,8 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.PERMISSION,
                             ex.errorCode(),
-                            nonBlank(ex.getMessage(), "Target is denied."),
+                            nonBlank(ex.getMessage(), messageResolver.resolve(
+                                    "praxis.bulk.error.target.denied", "Target is denied.")),
                             null,
                             Map.of()
                     )
@@ -261,7 +347,8 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.NOT_FOUND,
                             ex.errorCode(),
-                            nonBlank(ex.getMessage(), "Target not found."),
+                            nonBlank(ex.getMessage(), messageResolver.resolve(
+                                    "praxis.bulk.error.target.not.found", "Target resource was not found.")),
                             null,
                             Map.of()
                     )
@@ -275,7 +362,8 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                                     ? ResourceCommandErrorCategory.PRECONDITION
                                     : ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
                             ex.errorCode(),
-                            nonBlank(ex.getMessage(), "Target conflict."),
+                            nonBlank(ex.getMessage(), messageResolver.resolve(
+                                    "praxis.bulk.error.target.conflict", "Target conflict.")),
                             null,
                             Map.of()
                     )
@@ -286,7 +374,8 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 new ResourceCommandMessage(
                         ResourceCommandErrorCategory.VALIDATION,
                         ex.errorCode(),
-                        nonBlank(ex.getMessage(), "Target validation failed."),
+                        nonBlank(ex.getMessage(), messageResolver.resolve(
+                                "praxis.bulk.error.target.validation.failed", "Target validation failed.")),
                         null,
                         Map.of()
                 )
@@ -299,6 +388,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
         ResourceCommandErrorCategory category = conflict
                 ? ResourceCommandErrorCategory.CONFLICT_DEPENDENCY
                 : ResourceCommandErrorCategory.VALIDATION;
+        String fallback = messageResolver.resolve(
+                "praxis.bulk.error.rule.violation",
+                "Domain rule rejected the operation.");
         if (rules.getViolations() != null && !rules.getViolations().isEmpty()) {
             var first = rules.getViolations().getFirst();
             String joinedMessages = rules.getViolations().stream()
@@ -313,7 +405,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             category,
                             nonBlank(first.code(), "BULK_RULE_VIOLATION"),
-                            nonBlank(joinedMessages, "Domain rule rejected the operation."),
+                            nonBlank(joinedMessages, fallback),
                             null,
                             Map.of()
                     )
@@ -325,7 +417,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 new ResourceCommandMessage(
                         category,
                         code,
-                        nonBlank(rules.getMessage(), "Domain rule rejected the operation."),
+                        nonBlank(rules.getMessage(), fallback),
                         null,
                         Map.of()
                 )
@@ -334,7 +426,9 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
 
     private TranslatedFailure translateResponseStatus(ResponseStatusException ex) {
         int code = ex.getStatusCode().value();
-        String message = nonBlank(ex.getReason(), "Target request was rejected.");
+        String message = nonBlank(ex.getReason(), messageResolver.resolve(
+                "praxis.bulk.error.target.rejected",
+                "Target request was rejected."));
         if (code == 403) {
             return new TranslatedFailure(
                     BulkItemStatus.DENIED,
@@ -365,11 +459,17 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
         );
     }
 
-    private static TranslatedFailure unavailable(String code) {
+    private TranslatedFailure unavailable(String code) {
         return new TranslatedFailure(
                 BulkItemStatus.INVALID,
-                new ResourceCommandMessage(ResourceCommandErrorCategory.UNAVAILABLE, code,
-                        "A service required to process this target is unavailable.", null, Map.of())
+                new ResourceCommandMessage(
+                        ResourceCommandErrorCategory.UNAVAILABLE,
+                        code,
+                        messageResolver.resolve(
+                                "praxis.bulk.error.service.unavailable",
+                                "A service required to process this target is unavailable."),
+                        null,
+                        Map.of())
         );
     }
 
@@ -426,9 +526,10 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 || ex instanceof BulkFieldChangeValidationException;
     }
 
-    private static String formatConstraintViolations(ConstraintViolationException ex) {
+    private String formatConstraintViolations(ConstraintViolationException ex) {
+        String fallback = messageResolver.resolve("praxis.bulk.error.target.invalid", "Invalid bulk target input.");
         if (ex.getConstraintViolations() == null || ex.getConstraintViolations().isEmpty()) {
-            return "Invalid bulk target input.";
+            return fallback;
         }
         String joined = ex.getConstraintViolations().stream()
                 .map(v -> {
@@ -440,7 +541,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 .sorted()
                 .limit(3)
                 .collect(Collectors.joining("; "));
-        return joined.isBlank() ? "Invalid bulk target input." : joined;
+        return joined.isBlank() ? fallback : joined;
     }
 
     private static boolean isInstance(Throwable ex, Class<?> type) {

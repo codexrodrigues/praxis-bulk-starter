@@ -55,6 +55,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
     private final BulkDiagnosticTranslator diagnosticTranslator;
     private final PraxisBulkProperties properties;
     private final boolean allowNestedLeaseRenewal;
+    private final BulkMessageResolver messageResolver;
 
     public SpringSyncBulkExecutor(
             PlatformTransactionManager hostTransactionManager,
@@ -71,7 +72,8 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 authorizationGuard,
                 diagnosticTranslator,
                 properties,
-                !(executionStore instanceof JdbcBulkStore)
+                !(executionStore instanceof JdbcBulkStore),
+                BulkMessageResolver.defaults()
         );
     }
 
@@ -84,6 +86,28 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             PraxisBulkProperties properties,
             boolean allowNestedLeaseRenewal
     ) {
+        this(
+                hostTransactionManager,
+                proposalStore,
+                executionStore,
+                authorizationGuard,
+                diagnosticTranslator,
+                properties,
+                allowNestedLeaseRenewal,
+                BulkMessageResolver.defaults()
+        );
+    }
+
+    public SpringSyncBulkExecutor(
+            PlatformTransactionManager hostTransactionManager,
+            BulkProposalStore proposalStore,
+            BulkExecutionStore executionStore,
+            BulkAuthorizationGuard authorizationGuard,
+            BulkDiagnosticTranslator diagnosticTranslator,
+            PraxisBulkProperties properties,
+            boolean allowNestedLeaseRenewal,
+            BulkMessageResolver messageResolver
+    ) {
         this.hostTransactionManager = Objects.requireNonNull(hostTransactionManager, "hostTransactionManager");
         this.proposalStore = Objects.requireNonNull(proposalStore, "proposalStore");
         this.executionStore = Objects.requireNonNull(executionStore, "executionStore");
@@ -91,6 +115,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
         this.diagnosticTranslator = Objects.requireNonNull(diagnosticTranslator, "diagnosticTranslator");
         this.properties = Objects.requireNonNull(properties, "properties");
         this.allowNestedLeaseRenewal = allowNestedLeaseRenewal;
+        this.messageResolver = messageResolver == null ? BulkMessageResolver.defaults() : messageResolver;
     }
 
     @Override
@@ -181,7 +206,9 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     ResourceCommandMessage cancelMsg = new ResourceCommandMessage(
                             ResourceCommandErrorCategory.UNAVAILABLE,
                             "BULK_EXECUTION_CANCELLED",
-                            "Bulk execution was cancelled before this target was processed.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.execution.cancelled",
+                                    "Bulk execution was cancelled before this target was processed."),
                             null,
                             Map.of()
                     );
@@ -228,7 +255,9 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                             List.of(new ResourceCommandMessage(
                                     ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
                                     "BULK_TARGET_INVALID",
-                                    "Target execution produced no outcome.",
+                                    messageResolver.resolve(
+                                            "praxis.bulk.execution.no.outcome",
+                                            "Target execution produced no outcome."),
                                     null,
                                     Map.of()))
                     );
@@ -293,7 +322,9 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             execDiagnostics = List.of(new ResourceCommandMessage(
                     ResourceCommandErrorCategory.UNAVAILABLE,
                     "BULK_UNKNOWN_OUTCOMES",
-                    "Execution produced unknown item outcomes; reconciliation required.",
+                    messageResolver.resolve(
+                            "praxis.bulk.execution.unknown.outcomes",
+                            "Execution produced unknown item outcomes; reconciliation required."),
                     null,
                     Map.of()
             ));
@@ -376,7 +407,9 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     List.of(new ResourceCommandMessage(
                             ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
                             "BULK_EXECUTION_INTERRUPTED",
-                            "Bulk execution failed unexpectedly; reconciliation required.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.execution.summary.interrupted",
+                                    "Bulk execution failed unexpectedly; reconciliation required."),
                             null,
                             Map.of()
                     )),
@@ -442,7 +475,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                             status.setRollbackOnly();
                             var translated = diagnosticTranslator.translate(context, failure);
                             return AtomicBatchResult.rolledBackAt(items, i, translated.itemStatus(),
-                                    List.of(translated.message()));
+                                    List.of(translated.message()), messageResolver);
                         }
                         if (!allowed) {
                             status.setRollbackOnly();
@@ -453,9 +486,12 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                                     List.of(new ResourceCommandMessage(
                                             ResourceCommandErrorCategory.PERMISSION,
                                             "BULK_TARGET_UNAVAILABLE",
-                                            "Target is not authorized for atomic bulk execution.",
+                                            messageResolver.resolve(
+                                                    "praxis.bulk.execution.atomic.unauthorized",
+                                                    "Target is not authorized for atomic bulk execution."),
                                             null,
-                                            Map.of()))
+                                            Map.of())),
+                                    messageResolver
                             );
                         }
                     }
@@ -488,9 +524,13 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                                         List.of(new ResourceCommandMessage(
                                                 ResourceCommandErrorCategory.VALIDATION,
                                                 "BULK_ATOMIC_ITEM_FAILED",
-                                                "Atomic bulk handler returned non-success status " + itemStatus,
+                                                messageResolver.resolve(
+                                                        "praxis.bulk.execution.atomic.item.failed",
+                                                        new Object[]{itemStatus},
+                                                        "Atomic bulk handler returned non-success status " + itemStatus + "."),
                                                 null,
-                                                Map.of()))
+                                                Map.of())),
+                                        messageResolver
                                 );
                             }
                             perOrdinal.put(item.ordinal(), new ItemOutcome(itemStatus, List.of()));
@@ -510,14 +550,14 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                             if (outcome.status() != BulkItemStatus.CONFIRMED
                                     && outcome.status() != BulkItemStatus.UNCHANGED) {
                                 status.setRollbackOnly();
-                                return AtomicBatchResult.rolledBackAt(items, i, outcome.status(), outcome.diagnostics());
+                                return AtomicBatchResult.rolledBackAt(items, i, outcome.status(), outcome.diagnostics(), messageResolver);
                             }
                             perOrdinal.put(item.ordinal(), outcome);
                         } catch (Exception failure) {
                             status.setRollbackOnly();
                             var translated = diagnosticTranslator.translate(context, failure);
                             return AtomicBatchResult.rolledBackAt(
-                                    items, i, translated.itemStatus(), List.of(translated.message()));
+                                    items, i, translated.itemStatus(), List.of(translated.message()), messageResolver);
                         }
                     }
                     if (allowNestedLeaseRenewal && !renewLeaseBeforeCommit(execution, leaseDuration)) {
@@ -529,13 +569,13 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     status.setRollbackOnly();
                     var translated = diagnosticTranslator.translate(context, failure);
                     return AtomicBatchResult.rolledBackBatch(
-                            items, translated.itemStatus(), translated.message());
+                            items, translated.itemStatus(), translated.message(), messageResolver);
                 }
             });
         } catch (Exception commitOrTxFailure) {
             var translated = diagnosticTranslator.translate(context, commitOrTxFailure);
             batchResult = AtomicBatchResult.rolledBackBatch(
-                    items, translated.itemStatus(), translated.message());
+                    items, translated.itemStatus(), translated.message(), messageResolver);
         }
 
         if (batchResult != null && batchResult.leaseLost()) {
@@ -552,9 +592,12 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
                             "BULK_ATOMIC_FAILED",
-                            "Atomic transaction aborted unexpectedly.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.execution.atomic.aborted",
+                                    "Atomic transaction aborted unexpectedly."),
                             null,
-                            Map.of())
+                            Map.of()),
+                    messageResolver
             );
         }
 
@@ -600,7 +643,9 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             execDiagnostics = List.of(new ResourceCommandMessage(
                     ResourceCommandErrorCategory.UNAVAILABLE,
                     "BULK_UNKNOWN_OUTCOMES",
-                    "Execution produced unknown item outcomes; reconciliation required.",
+                    messageResolver.resolve(
+                            "praxis.bulk.execution.unknown.outcomes",
+                            "Execution produced unknown item outcomes; reconciliation required."),
                     null,
                     Map.of()
             ));
@@ -678,7 +723,9 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     List.of(new ResourceCommandMessage(
                             ResourceCommandErrorCategory.PERMISSION,
                             "BULK_TARGET_UNAVAILABLE",
-                            "Target is not authorized for this operation.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.target.unauthorized",
+                                    "Target is not authorized for this operation."),
                             null,
                             Map.of()))
             );
@@ -731,7 +778,8 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 List<StoredBulkProposalItem> items,
                 int failedIndex,
                 BulkItemStatus failureStatus,
-                List<ResourceCommandMessage> failureDiagnostics
+                List<ResourceCommandMessage> failureDiagnostics,
+                BulkMessageResolver messageResolver
         ) {
             BulkItemStatus effectiveStatus = (failureStatus == BulkItemStatus.CONFIRMED
                     || failureStatus == BulkItemStatus.UNCHANGED
@@ -743,14 +791,18 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                             ? List.of(new ResourceCommandMessage(
                             ResourceCommandErrorCategory.VALIDATION,
                             "BULK_ATOMIC_FAILED",
-                            "Atomic operation failed and was rolled back.",
+                            messageResolver.resolve(
+                                    "praxis.bulk.execution.atomic.failed",
+                                    "Atomic operation failed and was rolled back."),
                             null,
                             Map.of()))
                             : failureDiagnostics;
             ResourceCommandMessage rollbackMsg = new ResourceCommandMessage(
                     ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
                     "BULK_ATOMIC_ROLLED_BACK",
-                    "Transaction rolled back because another target in the atomic batch failed.",
+                    messageResolver.resolve(
+                            "praxis.bulk.execution.atomic.rolled.back",
+                            "Transaction rolled back because another target in the atomic batch failed."),
                     null,
                     Map.of()
             );
@@ -769,14 +821,17 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
         static AtomicBatchResult rolledBackBatch(
                 List<StoredBulkProposalItem> items,
                 BulkItemStatus failureStatus,
-                ResourceCommandMessage failureMessage
+                ResourceCommandMessage failureMessage,
+                BulkMessageResolver messageResolver
         ) {
             ResourceCommandMessage safeFailure = failureMessage != null
                     ? failureMessage
                     : new ResourceCommandMessage(
                     ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
                     "BULK_ATOMIC_FAILED",
-                    "Atomic transaction aborted unexpectedly.",
+                    messageResolver.resolve(
+                            "praxis.bulk.execution.atomic.aborted",
+                            "Atomic transaction aborted unexpectedly."),
                     null,
                     Map.of());
             boolean unknown = failureStatus == BulkItemStatus.UNKNOWN;
@@ -786,7 +841,9 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     : new ResourceCommandMessage(
                     ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
                     "BULK_ATOMIC_ROLLED_BACK",
-                    "Transaction rolled back because the atomic batch failed.",
+                    messageResolver.resolve(
+                            "praxis.bulk.execution.atomic.batch.rolled.back",
+                            "Transaction rolled back because the atomic batch failed."),
                     null,
                     Map.of());
             Map<Integer, ItemOutcome> map = new LinkedHashMap<>();

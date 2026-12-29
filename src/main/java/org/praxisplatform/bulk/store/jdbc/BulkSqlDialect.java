@@ -41,6 +41,57 @@ public final class BulkSqlDialect {
         }
     }
 
+    /**
+     * Infers the SQL vendor strictly from a configured JDBC URL without opening any connection,
+     * including wrapper JDBC URLs such as {@code jdbc:tc:postgresql:...},
+     * {@code jdbc:p6spy:postgresql:...}, and {@code jdbc:p6spy:h2:...}.
+     *
+     * @param jdbcUrl JDBC URL (nullable)
+     * @return inferred {@link Vendor}, or {@link Vendor#GENERIC} when blank or unrecognized
+     */
+    public static Vendor inferVendorFromUrl(String jdbcUrl) {
+        if (jdbcUrl == null || jdbcUrl.isBlank()) {
+            return Vendor.GENERIC;
+        }
+        String normalized = jdbcUrl.trim().toLowerCase(Locale.ROOT);
+        if (!normalized.startsWith("jdbc:")) {
+            return Vendor.GENERIC;
+        }
+        if (normalized.contains(":postgresql:")) {
+            return Vendor.POSTGRESQL;
+        }
+        if (normalized.contains(":h2:")) {
+            return Vendor.H2;
+        }
+        return Vendor.GENERIC;
+    }
+
+    /**
+     * Builds a {@link BulkSqlDialect} from a JDBC URL and optional schema without opening any
+     * database connection.
+     *
+     * @param jdbcUrl JDBC URL (nullable)
+     * @param schema optional schema name
+     * @return resolved dialect
+     */
+    public static BulkSqlDialect fromUrl(String jdbcUrl, String schema) {
+        return resolve(null, jdbcUrl, schema);
+    }
+
+    /**
+     * Resolves a {@link BulkSqlDialect} from an optional explicit vendor override, falling back
+     * to URL-based inference without opening any JDBC connection.
+     *
+     * @param explicitVendor optional explicit vendor override (may be {@code null})
+     * @param jdbcUrl JDBC URL used for inference when {@code explicitVendor} is {@code null}
+     * @param schema optional schema name
+     * @return resolved dialect
+     */
+    public static BulkSqlDialect resolve(Vendor explicitVendor, String jdbcUrl, String schema) {
+        Vendor vendor = explicitVendor != null ? explicitVendor : inferVendorFromUrl(jdbcUrl);
+        return new BulkSqlDialect(vendor, schema);
+    }
+
     public static BulkSqlDialect detect(DataSource dataSource, String schema) {
         Objects.requireNonNull(dataSource, "dataSource is required");
         Vendor detected = Vendor.GENERIC;
