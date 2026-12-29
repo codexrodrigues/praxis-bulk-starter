@@ -7,10 +7,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -22,20 +25,26 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.praxisplatform.bulk.api.BulkExecutionException;
 import org.praxisplatform.bulk.api.BulkOperationEngine;
+import org.praxisplatform.bulk.engine.AutoDiscoveredBulkResourceBindingResolver;
 import org.praxisplatform.bulk.engine.BulkMaintenanceService;
+import org.praxisplatform.bulk.engine.BulkMessageResolver;
 import org.praxisplatform.bulk.engine.BulkMetricsRecorder;
+import org.praxisplatform.bulk.engine.CompositeBulkResourceBindingResolver;
 import org.praxisplatform.bulk.engine.DefaultBulkCapabilityContractProvider;
 import org.praxisplatform.bulk.engine.DefaultBulkDiagnosticTranslator;
 import org.praxisplatform.bulk.engine.DefaultBulkIntentRedactor;
 import org.praxisplatform.bulk.engine.DefaultBulkOperationEngine;
 import org.praxisplatform.bulk.engine.SpringSyncBulkExecutor;
 import org.praxisplatform.bulk.spi.BulkAuthorizationGuard;
+import org.praxisplatform.bulk.spi.BulkBindingContributionContext;
 import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
+import org.praxisplatform.bulk.spi.BulkDomainExceptionTranslator;
 import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkExecutor;
 import org.praxisplatform.bulk.spi.BulkIntentRedactor;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
+import org.praxisplatform.bulk.spi.BulkResourceBindingContributor;
 import org.praxisplatform.bulk.spi.BulkResourceBindingResolver;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
 import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
@@ -58,13 +67,19 @@ import org.praxisplatform.uischema.bulk.BulkProposalStatus;
 import org.praxisplatform.uischema.bulk.BulkResourceOperationBindings;
 import org.praxisplatform.uischema.bulk.BulkUniformEvaluationRequest;
 import org.praxisplatform.uischema.capability.CanonicalCapabilityResolver;
+import org.praxisplatform.uischema.concurrency.ResourceVersionEtagService;
+import org.praxisplatform.uischema.concurrency.ResourceVersionScopeProvider;
 import org.praxisplatform.uischema.dto.CursorPage;
 import org.praxisplatform.uischema.openapi.CanonicalOperationResolver;
 import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
 import org.praxisplatform.uischema.schema.SchemaReferenceResolver;
+import jakarta.validation.Validator;
+import java.util.ArrayList;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.boot.LazyInitializationExcludeFilter;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -74,15 +89,19 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplicat
 import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.MessageSource;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Condition;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.core.type.AnnotatedTypeMetadata;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.AbstractDriverBasedDataSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -106,6 +125,42 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 public class PraxisBulkAutoConfiguration {
 
     private static final Logger log = LoggerFactory.getLogger(PraxisBulkAutoConfiguration.class);
+
+    @Bean
+    static LazyInitializationExcludeFilter praxisBulkLazyInitializationExcludeFilter() {
+        return (beanName, beanDefinition, beanType) ->
+                "bulkMaintenanceScheduler".equals(beanName)
+                        || (beanType != null && BulkMaintenanceScheduler.class.isAssignableFrom(beanType))
+                        || "bulkFlywayInitializer".equals(beanName)
+                        || (beanType != null && BulkFlywayMigrationResult.class.isAssignableFrom(beanType));
+    }
+
+    @Bean(name = "praxisBulkMessageSource")
+    @ConditionalOnMissingBean(name = "praxisBulkMessageSource")
+    public MessageSource praxisBulkMessageSource() {
+        return BulkMessageResolver.createDefaultMessageSource();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public BulkMessageResolver praxisBulkMessageResolver(
+            @Qualifier("praxisBulkMessageSource") MessageSource bulkMessageSource,
+            ListableBeanFactory beanFactory,
+            PraxisBulkProperties properties
+    ) {
+        MessageSource hostOverride = null;
+        if (beanFactory.containsBean("messageSource")
+                && beanFactory.isTypeMatch("messageSource", MessageSource.class)) {
+            MessageSource candidate = beanFactory.getBean("messageSource", MessageSource.class);
+            if (candidate != bulkMessageSource) {
+                hostOverride = candidate;
+            }
+        }
+        return new BulkMessageResolver(
+                bulkMessageSource,
+                hostOverride,
+                properties.getI18n().getDefaultLocale());
+    }
 
     @Bean
     @ConditionalOnMissingBean
@@ -137,23 +192,75 @@ public class PraxisBulkAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public BulkDiagnosticTranslator bulkDiagnosticTranslator() {
-        return new DefaultBulkDiagnosticTranslator();
+    public BulkDiagnosticTranslator bulkDiagnosticTranslator(
+            BulkMessageResolver messageResolver,
+            ObjectProvider<BulkDomainExceptionTranslator> domainTranslatorsProvider
+    ) {
+        return new DefaultBulkDiagnosticTranslator(
+                messageResolver,
+                domainTranslatorsProvider.orderedStream().toList());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public BulkBindingContributionContext bulkBindingContributionContext(
+            ListableBeanFactory beanFactory,
+            ObjectProvider<ObjectMapper> objectMapperProvider,
+            ObjectProvider<Validator> validatorProvider,
+            ObjectProvider<ResourceVersionEtagService> etagServiceProvider,
+            ObjectProvider<ResourceVersionScopeProvider> scopeProvider,
+            ObjectProvider<CanonicalOperationResolver> operationResolverProvider,
+            ObjectProvider<OpenApiDocumentService> openApiDocumentServiceProvider,
+            ObjectProvider<BulkResourceOperationBindings> operationBindingsProvider
+    ) {
+        return new BulkBindingContributionContext(
+                beanFactory,
+                objectMapperProvider,
+                validatorProvider,
+                etagServiceProvider,
+                scopeProvider,
+                operationResolverProvider,
+                openApiDocumentServiceProvider,
+                operationBindingsProvider
+        );
     }
 
     @Bean
     @ConditionalOnMissingBean
     public BulkResourceBindingResolver bulkResourceBindingResolver(
-            ObjectProvider<List<BulkResourceBinding<?, ?>>> explicitBindingsProvider
+            ObjectProvider<BulkResourceBindingContributor> contributorsProvider,
+            ObjectProvider<BulkResourceBinding<?, ?>> singleBindingsProvider,
+            ObjectProvider<List<BulkResourceBinding<?, ?>>> explicitBindingsProvider,
+            BulkBindingContributionContext contributionContext,
+            PraxisBulkProperties properties
     ) {
-        Map<String, BulkResourceBinding<?, ?>> map = new LinkedHashMap<>();
-        List<BulkResourceBinding<?, ?>> explicit = explicitBindingsProvider.getIfAvailable();
-        if (explicit != null) {
-            for (BulkResourceBinding<?, ?> binding : explicit) {
-                map.putIfAbsent(binding.resourceKey(), binding);
+        List<BulkResourceBindingContributor> contributors =
+                contributorsProvider.orderedStream().toList();
+        List<BulkResourceBinding<?, ?>> directBindings = new ArrayList<>();
+        Set<BulkResourceBinding<?, ?>> seenInstances = Collections.newSetFromMap(new IdentityHashMap<>());
+        singleBindingsProvider.orderedStream().forEach(binding -> {
+            if (binding != null && seenInstances.add(binding)) {
+                directBindings.add(binding);
             }
-        }
-        return key -> java.util.Optional.ofNullable(map.get(key));
+        });
+        explicitBindingsProvider.orderedStream().forEach(list -> {
+            if (list != null) {
+                for (BulkResourceBinding<?, ?> binding : list) {
+                    if (binding == null) {
+                        throw new IllegalStateException(
+                                "Direct BulkResourceBinding list must not contain null entries.");
+                    }
+                    if (seenInstances.add(binding)) {
+                        directBindings.add(binding);
+                    }
+                }
+            }
+        });
+        BulkResourceBindingResolver fallback = properties.getAutoBinding().isEnabled()
+                ? new AutoDiscoveredBulkResourceBindingResolver(contributionContext)
+                : null;
+        return new CompositeBulkResourceBindingResolver(
+                contributors, contributionContext, directBindings, fallback);
     }
 
     @Configuration(proxyBeanMethods = false)
@@ -204,10 +311,19 @@ public class PraxisBulkAutoConfiguration {
         @ConditionalOnMissingBean
         public BulkSqlDialect bulkSqlDialect(
                 ListableBeanFactory beanFactory,
+                Environment environment,
                 PraxisBulkProperties properties
         ) {
-            DataSource bulkDs = resolveBulkDataSource(beanFactory);
-            return BulkSqlDialect.detect(bulkDs, resolveEffectiveSchema(properties));
+            String bulkUrl = properties.getDatasource().getUrl();
+            boolean hasIsolatedBulkUrl = StringUtils.hasText(bulkUrl);
+            String effectiveUrl = hasIsolatedBulkUrl
+                    ? bulkUrl.trim()
+                    : environment.getProperty("spring.datasource.url");
+            if (properties.getDialect() == null && !StringUtils.hasText(effectiveUrl)) {
+                effectiveUrl = extractConfiguredJdbcUrl(resolveBulkDataSource(beanFactory));
+            }
+            String effectiveSchema = resolveEffectiveSchema(properties, effectiveUrl, hasIsolatedBulkUrl);
+            return BulkSqlDialect.resolve(properties.getDialect(), effectiveUrl, effectiveSchema);
         }
 
         @Bean
@@ -253,7 +369,8 @@ public class PraxisBulkAutoConfiguration {
             BulkExecutionStore executionStore,
             BulkAuthorizationGuard authorizationGuard,
             BulkDiagnosticTranslator diagnosticTranslator,
-            PraxisBulkProperties properties
+            PraxisBulkProperties properties,
+            BulkMessageResolver messageResolver
     ) {
         PlatformTransactionManager hostTx = resolveHostTransactionManager(beanFactory);
         boolean allowNestedLeaseRenewal = isIsolatedExecutionStore(beanFactory, executionStore, hostTx);
@@ -264,7 +381,8 @@ public class PraxisBulkAutoConfiguration {
                 authorizationGuard,
                 diagnosticTranslator,
                 properties,
-                allowNestedLeaseRenewal
+                allowNestedLeaseRenewal,
+                messageResolver
         );
     }
 
@@ -284,7 +402,8 @@ public class PraxisBulkAutoConfiguration {
             PraxisBulkProperties properties,
             ObjectMapper mapper,
             ApplicationEventPublisher eventPublisher,
-            ObjectProvider<BulkMetricsRecorder> metricsProvider
+            ObjectProvider<BulkMetricsRecorder> metricsProvider,
+            BulkMessageResolver messageResolver
     ) {
         List<BulkExecutor> executors = executorsProvider.getIfAvailable(List::of);
         PlatformTransactionManager hostTx = resolveHostTransactionManager(beanFactory);
@@ -301,7 +420,8 @@ public class PraxisBulkAutoConfiguration {
                 properties,
                 mapper,
                 eventPublisher,
-                metricsProvider.getIfAvailable(() -> BulkMetricsRecorder.NOOP)
+                metricsProvider.getIfAvailable(() -> BulkMetricsRecorder.NOOP),
+                messageResolver
         );
     }
 
@@ -491,14 +611,64 @@ public class PraxisBulkAutoConfiguration {
         return hasDistinctHostDataSource || !(hostTx instanceof DataSourceTransactionManager);
     }
 
+    private static String extractConfiguredJdbcUrl(DataSource dataSource) {
+        DataSource current = dataSource;
+        Set<DataSource> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        int depth = 0;
+        boolean hikariPresent = ClassUtils.isPresent(
+                "com.zaxxer.hikari.HikariDataSource",
+                PraxisBulkAutoConfiguration.class.getClassLoader());
+        while (current != null && depth++ < 8 && visited.add(current)) {
+            if (current instanceof AbstractDriverBasedDataSource driverDs) {
+                return driverDs.getUrl();
+            }
+            if (hikariPresent) {
+                String hikariUrl = HikariUrlExtractor.extract(current);
+                if (hikariUrl != null) {
+                    return hikariUrl;
+                }
+            }
+            if (current instanceof DelegatingDataSource delegating) {
+                current = delegating.getTargetDataSource();
+            } else {
+                break;
+            }
+        }
+        return null;
+    }
+
+    private static final class HikariUrlExtractor {
+        private static String extract(DataSource dataSource) {
+            if (dataSource instanceof com.zaxxer.hikari.HikariDataSource hikari) {
+                return hikari.getJdbcUrl();
+            }
+            return null;
+        }
+    }
+
     private static String resolveEffectiveSchema(PraxisBulkProperties properties) {
-        if (StringUtils.hasText(properties.getSchema())) {
-            return properties.getSchema();
+        String bulkUrl = properties.getDatasource().getUrl();
+        return resolveEffectiveSchema(properties, bulkUrl, StringUtils.hasText(bulkUrl));
+    }
+
+    private static String resolveEffectiveSchema(
+            PraxisBulkProperties properties,
+            String effectiveUrl,
+            boolean hasIsolatedBulkUrl
+    ) {
+        String primary = hasIsolatedBulkUrl
+                ? properties.getDatasource().getSchema()
+                : properties.getSchema();
+        String secondary = hasIsolatedBulkUrl
+                ? properties.getSchema()
+                : properties.getDatasource().getSchema();
+        if (StringUtils.hasText(primary)) {
+            return primary;
         }
-        if (StringUtils.hasText(properties.getDatasource().getSchema())) {
-            return properties.getDatasource().getSchema();
+        if (StringUtils.hasText(secondary)) {
+            return secondary;
         }
-        String hinted = BulkDataSourceIsolationAutoConfiguration.extractSchemaHint(properties.getDatasource().getUrl());
+        String hinted = BulkDataSourceIsolationAutoConfiguration.extractSchemaHint(effectiveUrl);
         return hinted != null ? hinted : "";
     }
 
