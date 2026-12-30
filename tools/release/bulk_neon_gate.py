@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -50,8 +51,12 @@ def check_source(expected):
     return head, git('rev-parse', 'HEAD^{tree}')
 
 
+def resolve_executable(name):
+    return shutil.which(name) or name
+
+
 def api(path, method='GET', body=None):
-    args = ['neon', 'api', path, '--no-analytics', '-X', method]
+    args = [resolve_executable('neon'), 'api', path, '--no-analytics', '-X', method]
     if body is not None:
         # Requests have only non-secret resource names, types and expiration.
         args.extend(['--data', json.dumps(body)])
@@ -99,7 +104,7 @@ def locate_child(base, name):
 
 
 def branch_by_id(base, child_id):
-    result = subprocess.run(['neon', 'api', f'{base}/branches/{child_id}', '--include', '--no-analytics'],
+    result = subprocess.run([resolve_executable('neon'), 'api', f'{base}/branches/{child_id}', '--include', '--no-analytics'],
                             capture_output=True, text=True, timeout=60)
     status = result.stdout.partition('\n')[0].split()
     require(len(status) >= 2 and status[0] == 'HTTP', 'Missing control-plane HTTP status for child')
@@ -233,11 +238,14 @@ def verify_reports(folder, inventory):
 
 def run_suite(db_env):
     # Maven receives database credentials for this disposable child only.
-    env = {key: value for key, value in os.environ.items() if key in
-           {'PATH', 'HOME', 'USER', 'JAVA_HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'MAVEN_HOME', 'M2_HOME'}}
+    allowed_env = {'PATH', 'HOME', 'USER', 'JAVA_HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'MAVEN_HOME', 'M2_HOME'}
+    if os.name == 'nt':
+        allowed_env |= {'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+                        'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA', 'PATHEXT'}
+    env = {key: value for key, value in os.environ.items() if key.upper() in allowed_env}
     env.update(db_env)
     passwords = [db_env['BULK_NEON_OWNER_PASSWORD'], db_env['BULK_NEON_RUNTIME_PASSWORD']]
-    proc = subprocess.Popen(['mvn', '-B', '-P', 'neon-gate', 'clean', 'test'], cwd=ROOT,
+    proc = subprocess.Popen([resolve_executable('mvn'), '-B', '-P', 'neon-gate', 'clean', 'test'], cwd=ROOT,
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         for line in proc.stdout:

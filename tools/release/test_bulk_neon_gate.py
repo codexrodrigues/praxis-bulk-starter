@@ -105,6 +105,41 @@ class BranchLookupTests(unittest.TestCase):
             with mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], exit_code, output, '')):
                 self.assertEqual(gate.branch_by_id('/projects/p', 'br-x'), expected)
 
+    def test_windows_executable_resolution_and_runtime_env_allowlist(self):
+        with mock.patch.object(gate.shutil, 'which', side_effect=lambda name: f'C:\\tools\\{name}.CMD'):
+            with mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '{}', '')) as run:
+                gate.api('/projects/p/branches', 'GET')
+            self.assertEqual(run.call_args.args[0][0], 'C:\\tools\\neon.CMD')
+            with mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'HTTP 200 OK\n\n{"branch":{"id":"br-x"}}', '')) as run:
+                gate.branch_by_id('/projects/p', 'br-x')
+            self.assertEqual(run.call_args.args[0][0], 'C:\\tools\\neon.CMD')
+
+        fake_proc = mock.Mock()
+        fake_proc.stdout = iter([])
+        fake_proc.wait.return_value = 0
+        fake_proc.poll.return_value = 0
+        fake_env = {
+            'PATH': 'C:\\Windows\\System32',
+            'SystemRoot': 'C:\\Windows',
+            'COMSPEC': 'C:\\Windows\\System32\\cmd.exe',
+            'USERPROFILE': 'C:\\Users\\runner',
+            'TEMP': 'C:\\Temp',
+            'NEON_API_KEY': 'secret-neon',
+            'GH_TOKEN': 'secret-gh',
+            'CENTRAL_TOKEN_PASS': 'secret-central',
+        }
+        with mock.patch.object(gate.os, 'name', 'nt'), \
+             mock.patch.dict(gate.os.environ, fake_env, clear=True), \
+             mock.patch.object(gate.shutil, 'which', return_value='C:\\maven\\mvn.CMD'), \
+             mock.patch.object(gate.subprocess, 'Popen', return_value=fake_proc) as popen:
+            gate.run_suite({'BULK_NEON_OWNER_PASSWORD': 'pw1', 'BULK_NEON_RUNTIME_PASSWORD': 'pw2'})
+        self.assertEqual(popen.call_args.args[0][0], 'C:\\maven\\mvn.CMD')
+        passed_env = {key.upper(): value for key, value in popen.call_args.kwargs['env'].items()}
+        for expected_key in ('SYSTEMROOT', 'COMSPEC', 'USERPROFILE', 'TEMP', 'PATH'):
+            self.assertIn(expected_key, passed_env)
+        for forbidden_key in ('NEON_API_KEY', 'GH_TOKEN', 'CENTRAL_TOKEN_PASS'):
+            self.assertNotIn(forbidden_key, passed_env)
+
 
 class ChildCustodyTests(unittest.TestCase):
     def setUp(self):
