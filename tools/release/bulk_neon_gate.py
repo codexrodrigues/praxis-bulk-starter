@@ -58,12 +58,12 @@ def resolve_executable(name):
 def resolve_neon_command():
     executable = resolve_executable('neon')
     if os.name == 'nt' and executable.lower().endswith(('.cmd', '.bat')):
-        base_dir = Path(executable).resolve().parent
-        cli_js = base_dir / 'node_modules' / 'neon' / 'dist' / 'cli.js'
-        if cli_js.is_file():
-            node_exe = base_dir / 'node.exe'
-            node = str(node_exe) if node_exe.is_file() else resolve_executable('node')
-            return [node, str(cli_js)]
+        base_dir = os.path.dirname(os.path.realpath(executable))
+        cli_js = os.path.join(base_dir, 'node_modules', 'neon', 'dist', 'cli.js')
+        if os.path.isfile(cli_js):
+            node_exe = os.path.join(base_dir, 'node.exe')
+            node = node_exe if os.path.isfile(node_exe) else resolve_executable('node')
+            return [node, cli_js]
     return [executable]
 
 
