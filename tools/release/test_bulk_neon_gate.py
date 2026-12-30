@@ -106,13 +106,23 @@ class BranchLookupTests(unittest.TestCase):
                 self.assertEqual(gate.branch_by_id('/projects/p', 'br-x'), expected)
 
     def test_windows_executable_resolution_and_runtime_env_allowlist(self):
-        with mock.patch.object(gate.shutil, 'which', side_effect=lambda name: f'C:\\tools\\{name}.CMD'):
-            with mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '{}', '')) as run:
-                gate.api('/projects/p/branches', 'GET')
-            self.assertEqual(run.call_args.args[0][0], 'C:\\tools\\neon.CMD')
-            with mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'HTTP 200 OK\n\n{"branch":{"id":"br-x"}}', '')) as run:
-                gate.branch_by_id('/projects/p', 'br-x')
-            self.assertEqual(run.call_args.args[0][0], 'C:\\tools\\neon.CMD')
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            neon_cmd = bin_dir / 'neon.CMD'
+            neon_cmd.write_text('@ECHO off\n')
+            node_exe = bin_dir / 'node.exe'
+            node_exe.write_bytes(b'')
+            cli_js = bin_dir / 'node_modules' / 'neon' / 'dist' / 'cli.js'
+            cli_js.parent.mkdir(parents=True)
+            cli_js.write_text('// cli\n')
+            with mock.patch.object(gate.os, 'name', 'nt'), \
+                 mock.patch.object(gate.shutil, 'which', return_value=str(neon_cmd)):
+                with mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '{}', '')) as run:
+                    gate.api('/projects/p/branches?search=a&limit=100', 'GET')
+                self.assertEqual(run.call_args.args[0][:2], [str(node_exe), str(cli_js)])
+                with mock.patch.object(gate.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'HTTP 200 OK\n\n{"branch":{"id":"br-x"}}', '')) as run:
+                    gate.branch_by_id('/projects/p', 'br-x')
+                self.assertEqual(run.call_args.args[0][:2], [str(node_exe), str(cli_js)])
 
         fake_proc = mock.Mock()
         fake_proc.stdout = iter([])

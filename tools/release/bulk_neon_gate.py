@@ -55,8 +55,20 @@ def resolve_executable(name):
     return shutil.which(name) or name
 
 
+def resolve_neon_command():
+    executable = resolve_executable('neon')
+    if os.name == 'nt' and executable.lower().endswith(('.cmd', '.bat')):
+        base_dir = Path(executable).resolve().parent
+        cli_js = base_dir / 'node_modules' / 'neon' / 'dist' / 'cli.js'
+        if cli_js.is_file():
+            node_exe = base_dir / 'node.exe'
+            node = str(node_exe) if node_exe.is_file() else resolve_executable('node')
+            return [node, str(cli_js)]
+    return [executable]
+
+
 def api(path, method='GET', body=None):
-    args = [resolve_executable('neon'), 'api', path, '--no-analytics', '-X', method]
+    args = [*resolve_neon_command(), 'api', path, '--no-analytics', '-X', method]
     if body is not None:
         # Requests have only non-secret resource names, types and expiration.
         args.extend(['--data', json.dumps(body)])
@@ -104,7 +116,7 @@ def locate_child(base, name):
 
 
 def branch_by_id(base, child_id):
-    result = subprocess.run([resolve_executable('neon'), 'api', f'{base}/branches/{child_id}', '--include', '--no-analytics'],
+    result = subprocess.run([*resolve_neon_command(), 'api', f'{base}/branches/{child_id}', '--include', '--no-analytics'],
                             capture_output=True, text=True, timeout=60)
     status = result.stdout.partition('\n')[0].split()
     require(len(status) >= 2 and status[0] == 'HTTP', 'Missing control-plane HTTP status for child')
