@@ -8,7 +8,8 @@
     "reconcileExpiredLeasesTransitionsStaleWorkersToReconciliationRequired",
     "actorScopedIdempotencyLeaseRenewalAndUpdateGuardAfterExternalReconciliation",
     "clockSkewItemTotalsReconciliationStaleReconcilePurgeAndNonRaceErrorPropagation",
-    "reconcileExpiredLeasesBatchesItemTotalsAcrossMultipleExecutions"
+    "reconcileExpiredLeasesBatchesItemTotalsAcrossMultipleExecutions",
+    "bulkCreateFourEyesCreatedWireIdAndImmediatePlanPurgePersistOnPostgres17"
   ],
   "org.praxisplatform.bulk.engine.BulkJpaPersistenceNeonIT": [
     "dryRunRollbackLeavesEntitiesUntouchedAndPerItemCommitBumpsHibernateVersion",

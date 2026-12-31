@@ -55,6 +55,7 @@ import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.bulk.BulkCapabilityContractProvider;
 import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
+import org.praxisplatform.uischema.bulk.BulkCreateEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkExecution;
 import org.praxisplatform.uischema.bulk.BulkExecutionMode;
 import org.praxisplatform.uischema.bulk.BulkExecutionStatus;
@@ -370,7 +371,8 @@ public class PraxisBulkAutoConfiguration {
             BulkAuthorizationGuard authorizationGuard,
             BulkDiagnosticTranslator diagnosticTranslator,
             PraxisBulkProperties properties,
-            BulkMessageResolver messageResolver
+            BulkMessageResolver messageResolver,
+            BulkIntentRedactor intentRedactor
     ) {
         PlatformTransactionManager hostTx = resolveHostTransactionManager(beanFactory);
         boolean allowNestedLeaseRenewal = isIsolatedExecutionStore(beanFactory, executionStore, hostTx);
@@ -382,7 +384,8 @@ public class PraxisBulkAutoConfiguration {
                 diagnosticTranslator,
                 properties,
                 allowNestedLeaseRenewal,
-                messageResolver
+                messageResolver,
+                intentRedactor
         );
     }
 
@@ -700,6 +703,14 @@ public class PraxisBulkAutoConfiguration {
         public <P, F> BulkProposal evaluateDomainCommand(
                 org.praxisplatform.bulk.api.BulkOperationContext context,
                 BulkCommandEvaluationRequest<P, ?, F> request
+        ) {
+            throw BulkExecutionException.disabled();
+        }
+
+        @Override
+        public BulkProposal evaluateCreate(
+                org.praxisplatform.bulk.api.BulkOperationContext context,
+                BulkCreateEvaluationRequest<?> request
         ) {
             throw BulkExecutionException.disabled();
         }

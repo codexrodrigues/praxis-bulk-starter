@@ -3,6 +3,7 @@ package org.praxisplatform.bulk.api;
 import java.util.UUID;
 import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
+import org.praxisplatform.uischema.bulk.BulkCreateEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkExecution;
 import org.praxisplatform.uischema.bulk.BulkItemEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkItemResult;
@@ -30,6 +31,13 @@ public interface BulkOperationEngine {
             BulkOperationContext context,
             BulkCommandEvaluationRequest<P, ?, F> request
     );
+
+    default BulkProposal evaluateCreate(
+            BulkOperationContext context,
+            BulkCreateEvaluationRequest<?> request
+    ) {
+        throw BulkExecutionException.unavailable("BULK_CREATE is not supported by this BulkOperationEngine.");
+    }
 
     BulkExecution confirm(
             BulkOperationContext context,

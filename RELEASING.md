@@ -16,7 +16,7 @@ O gate remoto requer Neon CLI `neon@9.10.0`, Python com `psycopg[binary]==3.2.13
 python3 tools/release/bulk_neon_gate.py
 ```
 
-O runner executa o perfil Maven `neon-gate` e confere os relatórios de 18 métodos com o [inventário](tools/release/bulk-neon-tests.json). São nove testes JDBC, sete JPA, um Flyway com dados do host preexistentes e o teste PostgreSQL de concorrência que já existia. O recibo em `target/bulk-neon-gate.json` identifica commit, árvore, branch, endpoint, identidades e resultado por método. O sucesso exige todos os casos executados e a ausência da child e de seus endpoints após a limpeza. O gate comprova PostgreSQL 17. As migrações H2 continuam distribuídas no starter.
+O runner executa o perfil Maven `neon-gate` e confere os relatórios de 19 métodos com o [inventário](tools/release/bulk-neon-tests.json). São dez testes JDBC, sete JPA, um Flyway com dados do host preexistentes e o teste PostgreSQL de concorrência que já existia. O recibo em `target/bulk-neon-gate.json` identifica commit, árvore, branch, endpoint, identidades e resultado por método. O sucesso exige todos os casos executados e a ausência da child e de seus endpoints após a limpeza. O gate comprova PostgreSQL 17. As migrações H2 continuam distribuídas no starter.
 
 ## Evidência externa e corte da RC.3
 

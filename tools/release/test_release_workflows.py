@@ -87,8 +87,10 @@ class ReleaseReceiptTest(unittest.TestCase):
         self.source = proof.git("rev-parse", "HEAD")
         self.receipt_path = Path(f"docs/release-evidence/bulk-neon/{self.source}.json")
         self.receipt_path.parent.mkdir(parents=True)
+        loaded_inventory = json.loads(inventory_file.read_text())
+        self.expected_test_count = sum(map(len, loaded_inventory.values()))
         self.receipt = {"status": "passed", "commit": self.source, "tree": proof.git("rev-parse", "HEAD^{tree}"),
-                        "tests": json.loads(inventory_file.read_text()), "test_counts": dict(tests=18, skipped=0, errors=0, failures=0),
+                        "tests": loaded_inventory, "test_counts": dict(tests=self.expected_test_count, skipped=0, errors=0, failures=0),
                         "cleanup": dict(branch_absent=True, endpoints_absent=True), "pg_version_num": 170005,
                         "owner": "owner", "runtime": "runtime", "database": "db",
                         "started_utc": "2026-11-28T12:00:00.823+00:00", "finished_utc": "2026-11-28T12:08:00Z",
@@ -196,8 +198,8 @@ class ReleaseReceiptTest(unittest.TestCase):
     def test_incomplete_failed_skipped_or_foreign_receipt_is_rejected(self):
         inventory = self.receipt["tests"].copy()
         inventory.pop(next(iter(inventory)))
-        for changes in (dict(tests=inventory), dict(test_counts=dict(tests=18, skipped=1, errors=0, failures=0)),
-                        dict(test_counts=dict(tests=18, skipped=False, errors=0, failures=0)),
+        for changes in (dict(tests=inventory), dict(test_counts=dict(tests=self.expected_test_count, skipped=1, errors=0, failures=0)),
+                        dict(test_counts=dict(tests=self.expected_test_count, skipped=False, errors=0, failures=0)),
                         dict(status="failed"), dict(tree="a" * 40), dict(commit="b" * 40), dict(tls="require"),
                         dict(owner="runtime"), dict(runtime=""), dict(started_utc="2026-11-28T12:00:00"),
                         dict(finished_utc="2026-11-28T13:31:00Z"), dict(expires_at="2026-11-28T15:00:00Z"),

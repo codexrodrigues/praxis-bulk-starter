@@ -31,6 +31,7 @@ import org.praxisplatform.bulk.model.StoredItemReadView;
 import org.praxisplatform.bulk.model.WireIdType;
 import org.praxisplatform.bulk.spi.BulkAuthorizationGuard;
 import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
+import org.praxisplatform.bulk.spi.BulkDomainCreateAdapter;
 import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation;
 import org.praxisplatform.bulk.spi.BulkExecutor;
@@ -41,9 +42,12 @@ import org.praxisplatform.bulk.spi.BulkResourceBindingResolver;
 import org.praxisplatform.bulk.spi.BulkTenantScopeResolver;
 import org.praxisplatform.rules.violation.PraxisRuleViolationException;
 import org.praxisplatform.rules.violation.SlotViolationDetail;
+import org.praxisplatform.uischema.bulk.BulkApprovalPolicy;
 import org.praxisplatform.uischema.bulk.BulkChangeOperator;
 import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
+import org.praxisplatform.uischema.bulk.BulkCreateEvaluationRequest;
+import org.praxisplatform.uischema.bulk.BulkCreateItem;
 import org.praxisplatform.uischema.bulk.BulkDomainCommandAdapter;
 import org.praxisplatform.uischema.bulk.BulkDomainResourceAdapter;
 import org.praxisplatform.uischema.bulk.BulkEditableFields;
@@ -293,6 +297,43 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         );
     }
 
+    @Override
+    public BulkProposal evaluateCreate(
+            BulkOperationContext context,
+            BulkCreateEvaluationRequest<?> request
+    ) {
+        Objects.requireNonNull(context, "context");
+        Objects.requireNonNull(request, "request");
+        if (context.mode() != BulkMode.BULK_CREATE) {
+            throw BulkExecutionException.invalid(
+                    "BULK_MODE_MISMATCH", "Operation context does not match BULK_CREATE.");
+        }
+        requireEnabledAndSupported(context, request.executionMode(), request);
+        authorizationGuard.checkOperationAllowed(context);
+
+        @SuppressWarnings("unchecked")
+        BulkResourceBinding<Object, Object> binding =
+                (BulkResourceBinding<Object, Object>) requireBinding(context.resourceKey());
+        BulkDomainCreateAdapter<Object> createAdapter = binding.createAdapter();
+        if (createAdapter == null) {
+            throw BulkExecutionException.unavailable(
+                    "No BulkDomainCreateAdapter registered for resourceKey: " + context.resourceKey());
+        }
+        if (request.items().size() > effectiveMaxTargets(context)) {
+            throw BulkExecutionException.invalid(
+                    "BULK_TARGET_LIMIT_EXCEEDED",
+                    "Requested items exceed maximum limit of " + effectiveMaxTargets(context) + ".");
+        }
+
+        return runEvaluation(
+                context,
+                request.executionMode(),
+                intentRedactor.redactCreate(context, request.items()),
+                binding,
+                evaluationInstant -> evaluateCreateList(context, createAdapter, request.items(), evaluationInstant)
+        );
+    }
+
     private <ID, F> BulkProposal runEvaluation(
             BulkOperationContext context,
             BulkExecutionMode executionMode,
@@ -303,18 +344,21 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         long startNanos = System.nanoTime();
         Instant now = Instant.now();
         UUID proposalId = UUID.randomUUID();
-        TransactionTemplate readOnlyTx = new TransactionTemplate(hostTransactionManager);
-        readOnlyTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-        readOnlyTx.setReadOnly(true);
-        readOnlyTx.setTimeout(Math.max(5, Math.min(300, effectiveMaxTargets(context) * 2)));
+        TransactionTemplate evalTx = new TransactionTemplate(hostTransactionManager);
+        evalTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        evalTx.setReadOnly(context.mode() != BulkMode.BULK_CREATE);
+        evalTx.setTimeout(Math.max(5, Math.min(300, effectiveMaxTargets(context) * 2)));
 
-        List<EvaluatedItem> evaluatedItems = readOnlyTx.execute(status -> {
+        List<EvaluatedItem> evaluatedItems = evalTx.execute(status -> {
             status.setRollbackOnly();
             try {
                 return simulation.run(now);
             } finally {
                 status.setRollbackOnly();
                 binding.domainAdapter().discardEvaluationState();
+                if (binding.createAdapter() != null) {
+                    binding.createAdapter().discardEvaluationState();
+                }
             }
         });
         if (evaluatedItems == null) {
@@ -324,14 +368,25 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         int targetCount = evaluatedItems.size();
         int executableCount = 0;
         int blockedCount = 0;
-        List<StoredBulkProposalItem> storedItems = new ArrayList<>(targetCount);
-        for (int ordinal = 0; ordinal < targetCount; ordinal++) {
-            EvaluatedItem entry = evaluatedItems.get(ordinal);
+        for (EvaluatedItem entry : evaluatedItems) {
             if (entry.decision() == BulkProposalItemResult.Decision.EXECUTABLE) {
                 executableCount++;
             } else {
                 blockedCount++;
             }
+        }
+
+        BulkProposalStatus proposalStatus = (targetCount > 0 && blockedCount == 0)
+                ? BulkProposalStatus.READY
+                : BulkProposalStatus.BLOCKED;
+
+        List<StoredBulkProposalItem> storedItems = new ArrayList<>(targetCount);
+        for (int ordinal = 0; ordinal < targetCount; ordinal++) {
+            EvaluatedItem entry = evaluatedItems.get(ordinal);
+            JsonNode storedPlan = proposalStatus == BulkProposalStatus.READY ? entry.plan() : null;
+            JsonNode redactedFacts = intentRedactor.redactFacts(context, entry.facts());
+            List<ResourceCommandMessage> redactedItemDiagnostics =
+                    intentRedactor.redactDiagnostics(context, entry.diagnostics());
             storedItems.add(new StoredBulkProposalItem(
                     proposalId,
                     ordinal,
@@ -339,15 +394,11 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     WireIdType.fromWire(entry.wireId()),
                     entry.observedVersion(),
                     entry.decision(),
-                    entry.plan(),
-                    entry.facts(),
-                    entry.diagnostics()
+                    storedPlan,
+                    redactedFacts,
+                    redactedItemDiagnostics
             ));
         }
-
-        BulkProposalStatus proposalStatus = (targetCount > 0 && blockedCount == 0)
-                ? BulkProposalStatus.READY
-                : BulkProposalStatus.BLOCKED;
         List<ResourceCommandMessage> proposalDiagnostics = new ArrayList<>();
         if (targetCount == 0) {
             proposalDiagnostics.add(new ResourceCommandMessage(
@@ -373,6 +424,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             }
         }
 
+        List<ResourceCommandMessage> redactedProposalDiagnostics =
+                intentRedactor.redactDiagnostics(context, proposalDiagnostics);
         BulkProposalTotals totals = new BulkProposalTotals(targetCount, targetCount, executableCount, blockedCount);
         JsonNode effectiveRedactedIntent = adjustRedactedTargetCount(redactedIntent, targetCount);
         Instant expiresAt = now.plus(effectiveProposalTtl(context));
@@ -392,11 +445,12 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 totals,
                 effectiveRedactedIntent,
                 null,
-                proposalDiagnostics,
+                redactedProposalDiagnostics,
                 List.of(),
                 now,
                 expiresAt,
-                null
+                null,
+                context.approvalPolicy()
         );
 
         proposalStore.saveProposal(storedProposal, storedItems);
@@ -662,6 +716,73 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         return results;
     }
 
+    private <ID> List<EvaluatedItem> evaluateCreateList(
+            BulkOperationContext context,
+            BulkDomainCreateAdapter<ID> createAdapter,
+            List<? extends BulkCreateItem<?>> items,
+            Instant referenceInstant
+    ) {
+        List<EvaluatedItem> results = new ArrayList<>(items.size());
+        Set<String> seenClientItemIds = new HashSet<>();
+        ResourceMutationContext mutationContext =
+                ResourceMutationContext.bulkEvaluation(BulkMode.BULK_CREATE, referenceInstant);
+
+        for (int ordinal = 0; ordinal < items.size(); ordinal++) {
+            BulkCreateItem<?> item = items.get(ordinal);
+            if (item == null || item.payload() == null) {
+                throw BulkExecutionException.invalid("BULK_TARGET_INVALID", "Create item and payload are required.");
+            }
+            String rawClientId = item.clientItemId();
+            String clientItemId = (rawClientId == null || rawClientId.isBlank())
+                    ? "row:" + ordinal
+                    : rawClientId.trim();
+            if (clientItemId.length() > 255) {
+                throw BulkExecutionException.invalid(
+                        "BULK_TARGET_INVALID",
+                        "Create item clientItemId exceeds maximum wire length of 255 characters.");
+            }
+            if (!seenClientItemIds.add(clientItemId)) {
+                throw BulkExecutionException.invalid(
+                        "BULK_TARGET_DUPLICATE", "Duplicate clientItemId in bulk create request.");
+            }
+
+            JsonNode payloadNode;
+            try {
+                payloadNode = item.payload() instanceof JsonNode node
+                        ? node.deepCopy()
+                        : mapper.valueToTree(item.payload());
+            } catch (IllegalArgumentException ex) {
+                var translated = diagnosticTranslator.translate(context, ex);
+                results.add(EvaluatedItem.blocked(clientItemId, null, List.of(translated.message())));
+                continue;
+            }
+
+            try {
+                BulkDomainCreateAdapter.CreateCandidate candidate = createAdapter.evaluateCreate(
+                        ordinal, clientItemId, payloadNode, mutationContext);
+                if (candidate == null || candidate.plan() == null) {
+                    throw new IllegalArgumentException("Bulk create evaluation produced no plan.");
+                }
+                results.add(EvaluatedItem.executable(
+                        clientItemId,
+                        null,
+                        candidate.plan(),
+                        candidate.facts()
+                ));
+            } catch (Exception failure) {
+                var translated = diagnosticTranslator.translate(context, failure);
+                results.add(EvaluatedItem.blocked(
+                        clientItemId,
+                        null,
+                        List.of(translated.message())
+                ));
+            } finally {
+                createAdapter.discardEvaluationState();
+            }
+        }
+        return results;
+    }
+
     private ResourceCommandMessage targetScopeFailure(BulkOperationContext context, Object domainId, boolean inScope) {
         try {
             if (inScope && authorizationGuard.isTargetAllowed(context, domainId)) {
@@ -711,20 +832,31 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         UUID proposalId = parseUuid(request.proposalId(), "proposalId");
         proposalStore.findProposal(context.tenantScope(), context.resourceKey(), proposalId)
                 .ifPresent(existingProposal -> {
+                    boolean sameOperation = existingProposal.operationId().equals(context.operationId());
+                    BulkApprovalPolicy effectivePolicy = sameOperation
+                            ? effectiveApprovalPolicy(context, existingProposal)
+                            : existingProposal.effectiveApprovalPolicy();
+                    if (effectivePolicy == BulkApprovalPolicy.FOUR_EYES
+                            && equalsNormalizedActor(existingProposal.actor(), context.actor())) {
+                        throw BulkExecutionException.forbidden(
+                                "Four-eyes approval requires a confirming actor different from the proposal creator.");
+                    }
                     authorizationGuard.checkConfirmAllowed(
                             context.tenantScope(),
                             context.resourceKey(),
                             existingProposal.operationId(),
                             existingProposal.actor(),
-                            context.actor()
+                            context.actor(),
+                            effectivePolicy
                     );
                     if (existingProposal.consumedAt() == null
-                            && existingProposal.operationId().equals(context.operationId())
+                            && sameOperation
                             && (existingProposal.mode() != context.mode()
-                            || existingProposal.atomicity() != context.atomicity())) {
+                            || existingProposal.atomicity() != context.atomicity()
+                            || existingProposal.effectiveApprovalPolicy() != context.approvalPolicy())) {
                         throw BulkExecutionException.conflict(
                                 "BULK_PROPOSAL_CONTRACT_MISMATCH",
-                                "Bulk proposal mode or atomicity no longer matches the active operation contract.");
+                                "Bulk proposal mode, atomicity, or approvalPolicy no longer matches the active operation contract.");
                     }
                 });
 
@@ -749,10 +881,11 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         return switch (reservation) {
             case ConfirmReservation.IdempotentReplay replay -> {
                 StoredBulkExecution existing = replay.existingExecution();
-                authorizationGuard.checkReadAllowed(
+                authorizationGuard.checkExecutionReadAllowed(
                         context.tenantScope(),
                         context.resourceKey(),
                         existing.operationId(),
+                        resolveProposalOwnerActor(existing),
                         existing.actor(),
                         context.actor()
                 );
@@ -779,8 +912,11 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             );
             case ConfirmReservation.ProposalNotFound ignored -> throw BulkExecutionException.notFound(
                     "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal was not found for this scope.");
-            case ConfirmReservation.ProposalExpired expired -> throw BulkExecutionException.expired(
-                    "Bulk proposal expired at " + expired.expiredAt() + ".");
+            case ConfirmReservation.ProposalExpired expired -> {
+                safePurgeProposalPlans(proposalId);
+                throw BulkExecutionException.expired(
+                        "Bulk proposal expired at " + expired.expiredAt() + ".");
+            }
             case ConfirmReservation.ProposalBlocked ignored -> throw BulkExecutionException.conflict(
                     "BULK_PROPOSAL_BLOCKED", "Blocked bulk proposals cannot be confirmed.");
             case ConfirmReservation.ProposalAlreadyConsumed consumed -> throw BulkExecutionException.conflict(
@@ -812,7 +948,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 execution.createdAt()
         ));
 
-        BulkExecution result;
+        BulkExecution result = null;
         try {
             BulkResourceBinding<ID, F> binding = (BulkResourceBinding<ID, F>) requireBinding(context.resourceKey());
             BulkExecutor executor = requireExecutor(proposal.executionMode());
@@ -820,6 +956,12 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         } catch (Throwable unexpected) {
             markInterruptedForReconciliation(execution);
             throw unexpected;
+        } finally {
+            if (result == null
+                    || result.status().terminal()
+                    || result.status() == org.praxisplatform.uischema.bulk.BulkExecutionStatus.RECONCILIATION_REQUIRED) {
+                safePurgeProposalPlans(proposal.proposalId());
+            }
         }
         metricsRecorder.recordExecution(
                 execution.resourceKey(),
@@ -890,8 +1032,17 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         StoredBulkProposal proposal = proposalStore.findProposal(tenantScope, resourceKey, proposalId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
                         "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found."));
-        authorizationGuard.checkReadAllowed(
-                tenantScope, resourceKey, proposal.operationId(), proposal.actor(), currentActor);
+        authorizationGuard.checkProposalReadAllowed(
+                tenantScope,
+                resourceKey,
+                proposal.operationId(),
+                proposal.actor(),
+                currentActor,
+                proposal.effectiveApprovalPolicy()
+        );
+        if (!proposal.expiresAt().isAfter(Instant.now())) {
+            safePurgeProposalPlans(proposal.proposalId());
+        }
         return proposal.toPublicProposal();
     }
 
@@ -907,8 +1058,17 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         StoredBulkProposal proposal = proposalStore.findProposal(tenantScope, resourceKey, proposalId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
                         "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found."));
-        authorizationGuard.checkReadAllowed(
-                tenantScope, resourceKey, proposal.operationId(), proposal.actor(), currentActor);
+        authorizationGuard.checkProposalReadAllowed(
+                tenantScope,
+                resourceKey,
+                proposal.operationId(),
+                proposal.actor(),
+                currentActor,
+                proposal.effectiveApprovalPolicy()
+        );
+        if (!proposal.expiresAt().isAfter(Instant.now())) {
+            safePurgeProposalPlans(proposal.proposalId());
+        }
         int normalizedSize = normalizePageSize(size);
         Integer afterOrdinal = KeysetCursorCodec.decodeNullable(afterCursor);
         CursorPage<StoredBulkProposalItem> page = proposalStore.findProposalItems(
@@ -916,8 +1076,15 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         List<StoredItemReadView> readViews = page.content().stream()
                 .map(item -> new StoredItemReadView(item.targetWireId(), item.targetWireIdType(), item.facts()))
                 .toList();
-        authorizationGuard.checkItemsReadAllowed(
-                tenantScope, resourceKey, proposal.operationId(), proposal.actor(), currentActor, readViews);
+        authorizationGuard.checkProposalItemsReadAllowed(
+                tenantScope,
+                resourceKey,
+                proposal.operationId(),
+                proposal.actor(),
+                currentActor,
+                proposal.effectiveApprovalPolicy(),
+                readViews
+        );
         List<BulkProposalItemResult<Object>> wireItems = page.content().stream()
                 .map(StoredBulkProposalItem::toPublicItemResult)
                 .toList();
@@ -931,8 +1098,14 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         StoredBulkExecution execution = executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
                         "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
-        authorizationGuard.checkReadAllowed(
-                tenantScope, resourceKey, execution.operationId(), execution.actor(), currentActor);
+        authorizationGuard.checkExecutionReadAllowed(
+                tenantScope,
+                resourceKey,
+                execution.operationId(),
+                resolveProposalOwnerActor(execution),
+                execution.actor(),
+                currentActor
+        );
         return execution.toPublicExecution();
     }
 
@@ -948,8 +1121,9 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         StoredBulkExecution execution = executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
                         "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
-        authorizationGuard.checkReadAllowed(
-                tenantScope, resourceKey, execution.operationId(), execution.actor(), currentActor);
+        String ownerActor = resolveProposalOwnerActor(execution);
+        authorizationGuard.checkExecutionReadAllowed(
+                tenantScope, resourceKey, execution.operationId(), ownerActor, execution.actor(), currentActor);
         int normalizedSize = normalizePageSize(size);
         Integer afterOrdinal = KeysetCursorCodec.decodeNullable(afterCursor);
         CursorPage<StoredBulkExecutionItem> page = executionStore.findExecutionItems(
@@ -957,8 +1131,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         List<StoredItemReadView> readViews = page.content().stream()
                 .map(item -> new StoredItemReadView(item.targetWireId(), item.targetWireIdType(), item.facts()))
                 .toList();
-        authorizationGuard.checkItemsReadAllowed(
-                tenantScope, resourceKey, execution.operationId(), execution.actor(), currentActor, readViews);
+        authorizationGuard.checkExecutionItemsReadAllowed(
+                tenantScope, resourceKey, execution.operationId(), ownerActor, execution.actor(), currentActor, readViews);
         List<BulkItemResult<Object>> wireItems = page.content().stream()
                 .map(StoredBulkExecutionItem::toPublicItemResult)
                 .toList();
@@ -972,10 +1146,17 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         StoredBulkExecution execution = executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
                         "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
-        authorizationGuard.checkReadAllowed(
-                tenantScope, resourceKey, execution.operationId(), execution.actor(), currentActor);
+        authorizationGuard.checkExecutionReadAllowed(
+                tenantScope,
+                resourceKey,
+                execution.operationId(),
+                resolveProposalOwnerActor(execution),
+                execution.actor(),
+                currentActor
+        );
         if (!execution.status().terminal()) {
             executionStore.markCancelRequested(tenantScope, resourceKey, executionId, Instant.now());
+            safePurgeProposalPlans(execution.proposalId());
             for (BulkExecutor executor : executors) {
                 if (executor.supports(execution.executionMode())) {
                     var maybeUpdated = executor.requestCancel(execution);
@@ -984,11 +1165,53 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     }
                 }
             }
+        } else {
+            safePurgeProposalPlans(execution.proposalId());
         }
         return executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .map(StoredBulkExecution::toPublicExecution)
                 .orElseThrow(() -> BulkExecutionException.notFound(
                         "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
+    }
+
+    private String resolveProposalOwnerActor(StoredBulkExecution execution) {
+        if (execution.proposalActor() != null && !execution.proposalActor().isBlank()) {
+            return execution.proposalActor();
+        }
+        return proposalStore.findProposal(execution.tenantScope(), execution.resourceKey(), execution.proposalId())
+                .map(StoredBulkProposal::actor)
+                .orElseGet(execution::effectiveProposalActor);
+    }
+
+    private static BulkApprovalPolicy effectiveApprovalPolicy(
+            BulkOperationContext context,
+            StoredBulkProposal proposal
+    ) {
+        if (proposal.effectiveApprovalPolicy() == BulkApprovalPolicy.FOUR_EYES
+                || context.approvalPolicy() == BulkApprovalPolicy.FOUR_EYES) {
+            return BulkApprovalPolicy.FOUR_EYES;
+        }
+        return BulkApprovalPolicy.SINGLE_OWNER;
+    }
+
+    private static boolean equalsNormalizedActor(String left, String right) {
+        if (left == null || right == null) {
+            return false;
+        }
+        String a = left.trim();
+        String b = right.trim();
+        return !a.isEmpty() && a.equals(b);
+    }
+
+    private void safePurgeProposalPlans(UUID proposalId) {
+        if (proposalId == null) {
+            return;
+        }
+        try {
+            proposalStore.purgeProposalPlans(proposalId);
+        } catch (RuntimeException ignored) {
+            // Best-effort defensive cleanup must not mask primary execution outcome or error.
+        }
     }
 
     private void requireEnabledAndSupported(
@@ -1212,7 +1435,7 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
     }
 
     private Duration effectiveProposalTtl(BulkOperationContext context) {
-        return BulkLimitsResolver.proposalTtl(properties, context.operationId());
+        return BulkLimitsResolver.proposalTtl(properties, context.operationId(), context.approvalPolicy());
     }
 
     private int normalizePageSize(int requested) {

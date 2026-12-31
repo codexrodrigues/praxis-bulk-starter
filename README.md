@@ -9,7 +9,7 @@ Starter Spring Boot para execucao governada de operacoes em lote em duas fases (
 - **Execucao Spring padrao:** `SpringSyncBulkExecutor` usa `TransactionTemplate` (`PER_ITEM` com `REQUIRES_NEW` e gravacao incremental de recibos + renovacao de lease; `ATOMIC` com `REQUIRES_NEW`, rollback completo e suporte a `BulkAtomicCommandHandler`).
 - **Multi-tenant & `schema-per-tenant`:** `JdbcBulkStore` qualifica explicitamente o schema configurado (`praxis.bulk.schema`), ignora headers `X-Tenant-Realm` / `X-Tenant-ID` por padrao (habilite apenas atras de proxy/gateway confiavel com `praxis.bulk.trust-tenant-headers=true`), escopa idempotencia por `(tenantScope, actor, operationId, idempotencyKey)` e impoe autorizacao fail-closed na leitura e confirmacao (`actor == ownerActor` + hook por pagina sobre `facts`).
 - **Isolamento opcional de `DataSource`:** compartilha o banco primario por padrao (recomenda-se `spring.jpa.open-in-view=false` ou dimensionamento de pool adequado ao `REQUIRES_NEW`) ou cria `bulkDataSource` / `bulkTransactionManager` dedicados ao configurar `praxis.bulk.datasource.url`. Em PostgreSQL com Flyway, inclua `org.flywaydb:flyway-database-postgresql`.
-- **Controllers suportados:** `AbstractBulkResourceController` e `AbstractBulkDuplicateDraftResourceController` (combinando `/duplicate-draft` com os endpoints canonicos bulk).
+- **Controllers suportados:** `AbstractBulkResourceController` e `AbstractBulkDuplicateDraftResourceController` (combinando `/duplicate-draft` com os endpoints canonicos bulk), alem das subclasses opt-in `AbstractBulkCreateResourceController` e `AbstractBulkCreateDuplicateDraftResourceController` para expor explicitamente `POST /bulk/create/evaluation` e `POST /bulk/create` (com suporte opcional a `FOUR_EYES`) sem adicionar rotas novas aos controllers existentes.
 
 ## Configuracao basica (`application.yml`)
 
@@ -31,7 +31,7 @@ praxis:
 
 ## Validação e release
 
-O perfil Maven `ci-smoke-unit` executa os testes unitários e de composição Spring sem banco. A CI também executa os contratos Python de release. A prova de persistência é executada pelo operador fora do GitHub Actions em uma branch Neon PostgreSQL 17 dedicada. Ela cobre 18 métodos de JDBC, JPA, migração Flyway e concorrência.
+O perfil Maven `ci-smoke-unit` executa os testes unitários e de composição Spring sem banco. A CI também executa os contratos Python de release. A prova de persistência é executada pelo operador fora do GitHub Actions em uma branch Neon PostgreSQL 17 dedicada. Ela cobre 19 métodos de JDBC, JPA, migração Flyway e concorrência.
 
 Antes do corte, um PR acrescenta o recibo da prova como única alteração sobre o commit da versão final. A tag aponta para o commit testado e referencia a integração do recibo na `main`. O workflow verifica esse vínculo antes de assinar e publicar os artefatos. [Guia de release](RELEASING.md) · [Política de Actions](ACTIONS-RELEASE-POLICY.md)
 

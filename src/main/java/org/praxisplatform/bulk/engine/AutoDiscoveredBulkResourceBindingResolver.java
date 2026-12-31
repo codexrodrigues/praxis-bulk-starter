@@ -10,6 +10,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.models.SpecVersion;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Validator;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
@@ -32,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 import org.praxisplatform.bulk.spi.BulkBindingContributionContext;
+import org.praxisplatform.bulk.spi.BulkDomainCreateAdapter;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.spi.BulkResourceBindingResolver;
 import org.praxisplatform.uischema.action.ActionScope;
@@ -57,6 +60,7 @@ import org.praxisplatform.uischema.openapi.CanonicalRequestBodyBinding;
 import org.praxisplatform.uischema.openapi.CanonicalRequestSchema;
 import org.praxisplatform.uischema.openapi.OpenApiDocumentService;
 import org.praxisplatform.uischema.service.base.AbstractBaseResourceService;
+import org.praxisplatform.uischema.service.base.ResourceMutationContext;
 import org.springframework.aop.framework.AopProxyUtils;
 import org.springframework.core.ResolvableType;
 import org.springframework.core.annotation.AnnotatedElementUtils;
@@ -82,7 +86,9 @@ public class AutoDiscoveredBulkResourceBindingResolver implements BulkResourceBi
             Class<?> controllerClass,
             AbstractBaseResourceService service,
             @Nullable BulkResourceOperations declaration,
-            @Nullable Class<?> updateDtoClass
+            @Nullable Class<?> createDtoClass,
+            @Nullable Class<?> updateDtoClass,
+            boolean supportsBulkCreate
     ) {}
 
     private record CachedEditableFields(
@@ -93,6 +99,7 @@ public class AutoDiscoveredBulkResourceBindingResolver implements BulkResourceBi
 
     private final BulkBindingContributionContext context;
     private final ConcurrentHashMap<String, BulkDomainResourceAdapter> adapterCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, BulkDomainCreateAdapter> createAdapterCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CachedEditableFields> editableCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, BulkEditableFields> fallbackEditableCache = new ConcurrentHashMap<>();
     private volatile @Nullable Map<String, DiscoveredResource> discoveredByKey;
@@ -130,13 +137,16 @@ public class AutoDiscoveredBulkResourceBindingResolver implements BulkResourceBi
         Map<String, BulkDomainCommandAdapter> commandAdapters =
                 resolveCommandAdapters(discovered, mapper, etags, scopeSupplier);
 
+        BulkDomainCreateAdapter createAdapter = resolveCreateAdapter(discovered, mapper, validator);
+
         return Optional.of(new BulkResourceBinding(
                 key,
                 adapter,
                 codec,
                 editableFields,
                 commandAdapters,
-                Map.of()
+                Map.of(),
+                createAdapter
         ));
     }
 
@@ -174,17 +184,21 @@ public class AutoDiscoveredBulkResourceBindingResolver implements BulkResourceBi
 
                 BulkResourceOperations declaration =
                         AnnotatedElementUtils.findMergedAnnotation(controllerClass, BulkResourceOperations.class);
+                Class<?> createDtoClass = resolveCreateDtoClass(service);
                 Class<?> updateDtoClass = resolveUpdateDtoClass(service);
+                boolean supportsBulkCreate = hasBulkCreateMethod(controllerClass, operationBindings, resourceKey)
+                        || service instanceof BulkDomainCreateAdapter<?>;
                 boolean eligible = declaration != null
                         || boundResourceKeys.contains(resourceKey)
                         || hasCollectionBulkMethod(controllerClass)
+                        || supportsBulkCreate
                         || (updateDtoClass != null && hasBulkEditableAnnotation(updateDtoClass));
                 if (!eligible) {
                     continue;
                 }
 
                 DiscoveredResource candidate = new DiscoveredResource(
-                        resourceKey, controllerClass, service, declaration, updateDtoClass);
+                        resourceKey, controllerClass, service, declaration, createDtoClass, updateDtoClass, supportsBulkCreate);
                 DiscoveredResource previous = indexed.putIfAbsent(resourceKey, candidate);
                 if (previous != null) {
                     throw new IllegalStateException(
@@ -332,6 +346,109 @@ public class AutoDiscoveredBulkResourceBindingResolver implements BulkResourceBi
             return service;
         }
         return null;
+    }
+
+    private @Nullable BulkDomainCreateAdapter resolveCreateAdapter(
+            DiscoveredResource discovered,
+            ObjectMapper mapper,
+            @Nullable Validator validator
+    ) {
+        if (!discovered.supportsBulkCreate()) {
+            return null;
+        }
+        return createAdapterCache.computeIfAbsent(discovered.resourceKey(), ignored -> {
+            if (discovered.service() instanceof BulkDomainCreateAdapter<?> customAdapter) {
+                return customAdapter;
+            }
+            Class<?> createDtoClass = discovered.createDtoClass();
+            if (createDtoClass == null) {
+                return null;
+            }
+            return new DefaultServiceBulkDomainCreateAdapter(
+                    discovered.service(), createDtoClass, mapper, validator);
+        });
+    }
+
+    private static boolean hasBulkCreateMethod(
+            Class<?> controllerClass,
+            @Nullable BulkResourceOperationBindings operationBindings,
+            String resourceKey
+    ) {
+        if (operationBindings != null) {
+            for (BulkOperationBinding opBinding : operationBindings.bulkOperations()) {
+                if (resourceKey.equals(opBinding.resourceKey()) && opBinding.mode() == BulkMode.BULK_CREATE) {
+                    return true;
+                }
+            }
+        }
+        for (Method method : controllerClass.getMethods()) {
+            BulkOperation bulkOp = AnnotatedElementUtils.findMergedAnnotation(method, BulkOperation.class);
+            if (bulkOp != null && bulkOp.mode() == BulkMode.BULK_CREATE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static @Nullable Class<?> resolveCreateDtoClass(AbstractBaseResourceService service) {
+        Class<?> userClass = ClassUtils.getUserClass(service);
+        Class<?> resolved = ResolvableType.forClass(userClass)
+                .as(AbstractBaseResourceService.class)
+                .getGeneric(4)
+                .resolve();
+        return (resolved == null || resolved == Object.class) ? null : resolved;
+    }
+
+    private static final class DefaultServiceBulkDomainCreateAdapter implements BulkDomainCreateAdapter<Object> {
+
+        private final AbstractBaseResourceService service;
+        private final Class<?> createDtoClass;
+        private final ObjectMapper mapper;
+        private final @Nullable Validator validator;
+
+        private DefaultServiceBulkDomainCreateAdapter(
+                AbstractBaseResourceService service,
+                Class<?> createDtoClass,
+                ObjectMapper mapper,
+                @Nullable Validator validator
+        ) {
+            this.service = service;
+            this.createDtoClass = createDtoClass;
+            this.mapper = mapper;
+            this.validator = validator;
+        }
+
+        @Override
+        public CreateCandidate evaluateCreate(
+                int ordinal,
+                String clientItemId,
+                com.fasterxml.jackson.databind.JsonNode payload,
+                ResourceMutationContext mutationContext
+        ) {
+            Object dto = convertPayload(payload);
+            if (validator != null) {
+                Set<ConstraintViolation<Object>> violations = validator.validate(dto);
+                if (!violations.isEmpty()) {
+                    throw new ConstraintViolationException(violations);
+                }
+            }
+            return new CreateCandidate(mapper.valueToTree(dto), null);
+        }
+
+        @Override
+        public Object create(com.fasterxml.jackson.databind.JsonNode plan, ResourceMutationContext mutationContext) {
+            Object dto = convertPayload(plan);
+            var saved = service.create(dto);
+            return saved == null ? null : saved.id();
+        }
+
+        private Object convertPayload(com.fasterxml.jackson.databind.JsonNode node) {
+            try {
+                return mapper.treeToValue(node, createDtoClass);
+            } catch (Exception ex) {
+                throw new IllegalArgumentException("Invalid bulk create payload.", ex);
+            }
+        }
     }
 
     private static @Nullable Class<?> resolveUpdateDtoClass(AbstractBaseResourceService service) {

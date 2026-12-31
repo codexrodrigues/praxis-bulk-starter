@@ -27,6 +27,7 @@ import org.praxisplatform.bulk.model.WireIdType;
 import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
+import org.praxisplatform.uischema.bulk.BulkApprovalPolicy;
 import org.praxisplatform.uischema.bulk.BulkEvidenceReference;
 import org.praxisplatform.uischema.bulk.BulkExecutionMode;
 import org.praxisplatform.uischema.bulk.BulkExecutionStatus;
@@ -94,12 +95,12 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                     + "proposal_id, tenant_scope, resource_key, operation_id, operation_ref_json, "
                     + "mode, execution_mode, atomicity, status, actor, correlation_id, target_count, "
                     + "totals_json, redacted_intent_json, shared_plan_json, diagnostics_json, "
-                    + "evidence_json, created_at, expires_at, consumed_at"
+                    + "evidence_json, created_at, expires_at, consumed_at, approval_policy"
                     + ") VALUES ("
                     + ":proposalId, :tenantScope, :resourceKey, :operationId, :operationRefJson, "
                     + ":mode, :executionMode, :atomicity, :status, :actor, :correlationId, :targetCount, "
                     + ":totalsJson, :redactedIntentJson, :sharedPlanJson, :diagnosticsJson, "
-                    + ":evidenceJson, :createdAt, :expiresAt, :consumedAt"
+                    + ":evidenceJson, :createdAt, :expiresAt, :consumedAt, :approvalPolicy"
                     + ")";
             MapSqlParameterSource params = new MapSqlParameterSource()
                     .addValue("proposalId", proposal.proposalId().toString())
@@ -121,7 +122,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                     .addValue("evidenceJson", writeJson(proposal.evidence()))
                     .addValue("createdAt", toOffsetDateTime(proposal.createdAt()), Types.TIMESTAMP_WITH_TIMEZONE)
                     .addValue("expiresAt", toOffsetDateTime(proposal.expiresAt()), Types.TIMESTAMP_WITH_TIMEZONE)
-                    .addValue("consumedAt", toOffsetDateTime(proposal.consumedAt()), Types.TIMESTAMP_WITH_TIMEZONE);
+                    .addValue("consumedAt", toOffsetDateTime(proposal.consumedAt()), Types.TIMESTAMP_WITH_TIMEZONE)
+                    .addValue("approvalPolicy", proposal.effectiveApprovalPolicy().name());
             jdbc.update(insertProposal, params);
 
             if (items != null && !items.isEmpty()) {
@@ -222,11 +224,66 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
     }
 
     @Override
+    public void purgeProposalPlans(UUID proposalId) {
+        Objects.requireNonNull(proposalId, "proposalId is required");
+        txTemplate.executeWithoutResult(status -> purgeProposalPlansInCurrentTx(proposalId));
+    }
+
+    private void purgeProposalPlansInCurrentTx(UUID proposalId) {
+        MapSqlParameterSource params = new MapSqlParameterSource("proposalId", proposalId.toString());
+        // Always update parent table before child table to preserve a single lock order with reserveConfirmation.
+        jdbc.update(
+                "UPDATE " + proposalTable
+                        + " SET shared_plan_json = NULL WHERE proposal_id = :proposalId AND shared_plan_json IS NOT NULL",
+                params
+        );
+        jdbc.update(
+                "UPDATE " + proposalItemTable
+                        + " SET plan_json = NULL WHERE proposal_id = :proposalId AND plan_json IS NOT NULL",
+                params
+        );
+    }
+
+    @Override
     public int purgeExpiredProposals(Instant unconsumedCutoff, Instant consumedCutoff, int limit) {
         if (limit <= 0) {
             return 0;
         }
         Integer executed = txTemplate.execute(status -> {
+            OffsetDateTime unconsumedTs = toOffsetDateTime(unconsumedCutoff);
+            String selectPlanPurgeIds = "SELECT p.proposal_id FROM " + proposalTable + " p "
+                    + "WHERE ((p.consumed_at IS NULL AND p.expires_at < :unconsumedCutoff) "
+                    + "OR (p.consumed_at IS NOT NULL AND NOT EXISTS ("
+                    + "SELECT 1 FROM " + executionTable + " e "
+                    + "WHERE e.proposal_id = p.proposal_id "
+                    + "AND e.status IN ('QUEUED', 'RUNNING', 'CANCEL_REQUESTED')))) "
+                    + "AND (p.shared_plan_json IS NOT NULL OR EXISTS ("
+                    + "SELECT 1 FROM " + proposalItemTable + " i "
+                    + "WHERE i.proposal_id = p.proposal_id AND i.plan_json IS NOT NULL)) "
+                    + "ORDER BY p.expires_at ASC, p.proposal_id ASC "
+                    + dialect.limitOffsetZeroClause("limit")
+                    + skipLockedSuffix();
+            List<String> planPurgeIds = jdbc.queryForList(
+                    selectPlanPurgeIds,
+                    new MapSqlParameterSource()
+                            .addValue("unconsumedCutoff", unconsumedTs, Types.TIMESTAMP_WITH_TIMEZONE)
+                            .addValue("limit", limit),
+                    String.class
+            );
+            if (!planPurgeIds.isEmpty()) {
+                MapSqlParameterSource purgeParams = new MapSqlParameterSource("ids", planPurgeIds);
+                jdbc.update(
+                        "UPDATE " + proposalTable + " SET shared_plan_json = NULL "
+                                + "WHERE proposal_id IN (:ids) AND shared_plan_json IS NOT NULL",
+                        purgeParams
+                );
+                jdbc.update(
+                        "UPDATE " + proposalItemTable + " SET plan_json = NULL "
+                                + "WHERE proposal_id IN (:ids) AND plan_json IS NOT NULL",
+                        purgeParams
+                );
+            }
+
             int totalDeleted = 0;
             String selectUnconsumed = "SELECT proposal_id FROM " + proposalTable
                     + " WHERE consumed_at IS NULL AND expires_at < :unconsumedCutoff "
@@ -236,7 +293,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             List<String> unconsumedIds = jdbc.queryForList(
                     selectUnconsumed,
                     new MapSqlParameterSource()
-                            .addValue("unconsumedCutoff", toOffsetDateTime(unconsumedCutoff), Types.TIMESTAMP_WITH_TIMEZONE)
+                            .addValue("unconsumedCutoff", unconsumedTs, Types.TIMESTAMP_WITH_TIMEZONE)
                             .addValue("limit", limit),
                     String.class
             );
@@ -358,6 +415,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             return new ConfirmReservation.ProposalBlocked();
         }
         if (!proposal.expiresAt().isAfter(now)) {
+            purgeProposalPlansInCurrentTx(proposalId);
             return new ConfirmReservation.ProposalExpired(proposal.expiresAt());
         }
 
@@ -408,19 +466,20 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                 List.of(),
                 now,
                 now,
-                null
+                null,
+                proposal.actor()
         );
 
         String insertExec = "INSERT INTO " + executionTable + " ("
                 + "execution_id, proposal_id, tenant_scope, resource_key, operation_id, operation_ref_json, "
                 + "idempotency_key, mode, execution_mode, atomicity, status, actor, correlation_id, "
                 + "owner_instance_id, lease_expires_at, batch_job_execution_id, totals_json, diagnostics_json, "
-                + "created_at, updated_at, terminal_at"
+                + "created_at, updated_at, terminal_at, proposal_actor"
                 + ") VALUES ("
                 + ":executionId, :proposalId, :tenantScope, :resourceKey, :operationId, :operationRefJson, "
                 + ":idempotencyKey, :mode, :executionMode, :atomicity, :status, :actor, :correlationId, "
                 + ":ownerInstanceId, :leaseExpiresAt, :batchJobExecutionId, :totalsJson, :diagnosticsJson, "
-                + ":createdAt, :updatedAt, :terminalAt"
+                + ":createdAt, :updatedAt, :terminalAt, :proposalActor"
                 + ")";
         jdbc.update(
                 insertExec,
@@ -446,6 +505,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                         .addValue("createdAt", toOffsetDateTime(now), Types.TIMESTAMP_WITH_TIMEZONE)
                         .addValue("updatedAt", toOffsetDateTime(now), Types.TIMESTAMP_WITH_TIMEZONE)
                         .addValue("terminalAt", null, Types.TIMESTAMP_WITH_TIMEZONE)
+                        .addValue("proposalActor", proposal.actor())
         );
         return new ConfirmReservation.Reserved(proposal, execution);
     }
@@ -546,10 +606,10 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
         txTemplate.executeWithoutResult(status -> {
             String sql = "INSERT INTO " + executionItemTable + " ("
                     + "execution_id, ordinal, target_wire_id, target_wire_id_type, "
-                    + "status, facts_json, diagnostics_json, recorded_at"
+                    + "status, facts_json, diagnostics_json, recorded_at, created_wire_id"
                     + ") VALUES ("
                     + ":executionId, :ordinal, :targetWireId, :targetWireIdType, "
-                    + ":status, :factsJson, :diagnosticsJson, :recordedAt"
+                    + ":status, :factsJson, :diagnosticsJson, :recordedAt, :createdWireId"
                     + ")";
             MapSqlParameterSource[] batch = new MapSqlParameterSource[items.size()];
             for (int i = 0; i < items.size(); i++) {
@@ -562,7 +622,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                         .addValue("status", item.status().name())
                         .addValue("factsJson", writeJsonNullable(item.facts()))
                         .addValue("diagnosticsJson", writeJson(item.diagnostics()))
-                        .addValue("recordedAt", toOffsetDateTime(item.recordedAt()), Types.TIMESTAMP_WITH_TIMEZONE);
+                        .addValue("recordedAt", toOffsetDateTime(item.recordedAt()), Types.TIMESTAMP_WITH_TIMEZONE)
+                        .addValue("createdWireId", item.createdWireId());
             }
             jdbc.batchUpdate(sql, batch);
         });
@@ -893,6 +954,10 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
     }
 
     private StoredBulkProposal mapProposal(ResultSet rs) throws SQLException {
+        String rawPolicy = rs.getString("approval_policy");
+        BulkApprovalPolicy approvalPolicy = (rawPolicy == null || rawPolicy.isBlank())
+                ? BulkApprovalPolicy.SINGLE_OWNER
+                : BulkApprovalPolicy.valueOf(rawPolicy);
         return new StoredBulkProposal(
                 UUID.fromString(rs.getString("proposal_id")),
                 rs.getString("tenant_scope"),
@@ -913,7 +978,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                 readJson(rs.getString("evidence_json"), EVIDENCE_LIST_TYPE),
                 getInstant(rs, "created_at"),
                 getInstant(rs, "expires_at"),
-                getInstantNullable(rs, "consumed_at")
+                getInstantNullable(rs, "consumed_at"),
+                approvalPolicy
         );
     }
 
@@ -934,6 +1000,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
     private StoredBulkExecution mapExecution(ResultSet rs) throws SQLException {
         long rawBatchId = rs.getLong("batch_job_execution_id");
         Long batchJobId = rs.wasNull() ? null : rawBatchId;
+        String actor = rs.getString("actor");
+        String proposalActor = rs.getString("proposal_actor");
         return new StoredBulkExecution(
                 UUID.fromString(rs.getString("execution_id")),
                 UUID.fromString(rs.getString("proposal_id")),
@@ -946,7 +1014,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                 BulkExecutionMode.valueOf(rs.getString("execution_mode")),
                 ActionCollectionAtomicity.valueOf(rs.getString("atomicity")),
                 BulkExecutionStatus.valueOf(rs.getString("status")),
-                rs.getString("actor"),
+                actor,
                 rs.getString("correlation_id"),
                 rs.getString("owner_instance_id"),
                 getInstantNullable(rs, "lease_expires_at"),
@@ -955,7 +1023,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                 readJson(rs.getString("diagnostics_json"), DIAGNOSTIC_LIST_TYPE),
                 getInstant(rs, "created_at"),
                 getInstant(rs, "updated_at"),
-                getInstantNullable(rs, "terminal_at")
+                getInstantNullable(rs, "terminal_at"),
+                proposalActor
         );
     }
 
@@ -968,7 +1037,8 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
                 BulkItemStatus.valueOf(rs.getString("status")),
                 readTreeNullable(rs.getString("facts_json")),
                 readJson(rs.getString("diagnostics_json"), DIAGNOSTIC_LIST_TYPE),
-                getInstant(rs, "recorded_at")
+                getInstant(rs, "recorded_at"),
+                rs.getString("created_wire_id")
         );
     }
 

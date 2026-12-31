@@ -14,7 +14,8 @@ public record BulkResourceBinding<ID, F>(
         BulkIdentityCodec<?, ID> identityCodec,
         BulkEditableFields editableFields,
         Map<String, BulkDomainCommandAdapter<ID>> commandAdapters,
-        Map<String, BulkAtomicCommandHandler<ID>> atomicCommandHandlers
+        Map<String, BulkAtomicCommandHandler<ID>> atomicCommandHandlers,
+        BulkDomainCreateAdapter<ID> createAdapter
 ) {
     public BulkResourceBinding {
         if (resourceKey == null || resourceKey.isBlank()) {
@@ -31,8 +32,19 @@ public record BulkResourceBinding<ID, F>(
             BulkDomainResourceAdapter<ID, F> domainAdapter,
             BulkIdentityCodec<?, ID> identityCodec,
             BulkEditableFields editableFields,
+            Map<String, BulkDomainCommandAdapter<ID>> commandAdapters,
+            Map<String, BulkAtomicCommandHandler<ID>> atomicCommandHandlers
+    ) {
+        this(resourceKey, domainAdapter, identityCodec, editableFields, commandAdapters, atomicCommandHandlers, null);
+    }
+
+    public BulkResourceBinding(
+            String resourceKey,
+            BulkDomainResourceAdapter<ID, F> domainAdapter,
+            BulkIdentityCodec<?, ID> identityCodec,
+            BulkEditableFields editableFields,
             Map<String, BulkDomainCommandAdapter<ID>> commandAdapters
     ) {
-        this(resourceKey, domainAdapter, identityCodec, editableFields, commandAdapters, Map.of());
+        this(resourceKey, domainAdapter, identityCodec, editableFields, commandAdapters, Map.of(), null);
     }
 }

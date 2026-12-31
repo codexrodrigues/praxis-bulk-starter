@@ -102,8 +102,76 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
     }
 
     @Override
+    public void purgeProposalPlans(UUID proposalId) {
+        if (proposalId == null) {
+            return;
+        }
+        synchronized (lock) {
+            purgeProposalPlansLocked(proposalId);
+        }
+    }
+
+    private void purgeProposalPlansLocked(UUID proposalId) {
+        StoredBulkProposal proposal = proposals.get(proposalId);
+        if (proposal != null && proposal.sharedPlan() != null) {
+            proposals.put(proposalId, new StoredBulkProposal(
+                    proposal.proposalId(),
+                    proposal.tenantScope(),
+                    proposal.resourceKey(),
+                    proposal.operationId(),
+                    proposal.operationRef(),
+                    proposal.mode(),
+                    proposal.executionMode(),
+                    proposal.atomicity(),
+                    proposal.status(),
+                    proposal.actor(),
+                    proposal.correlationId(),
+                    proposal.targetCount(),
+                    proposal.totals(),
+                    proposal.redactedIntent(),
+                    null,
+                    proposal.diagnostics(),
+                    proposal.evidence(),
+                    proposal.createdAt(),
+                    proposal.expiresAt(),
+                    proposal.consumedAt(),
+                    proposal.approvalPolicy()
+            ));
+        }
+        List<StoredBulkProposalItem> items = proposalItems.get(proposalId);
+        if (items != null && !items.isEmpty()) {
+            List<StoredBulkProposalItem> scrubbed = new ArrayList<>(items.size());
+            for (StoredBulkProposalItem item : items) {
+                scrubbed.add(item.plan() == null
+                        ? item
+                        : new StoredBulkProposalItem(
+                                item.proposalId(),
+                                item.ordinal(),
+                                item.targetWireId(),
+                                item.targetWireIdType(),
+                                item.observedVersion(),
+                                item.decision(),
+                                null,
+                                item.facts(),
+                                item.diagnostics()
+                        ));
+            }
+            proposalItems.put(proposalId, scrubbed);
+        }
+    }
+
+    @Override
     public int purgeExpiredProposals(Instant unconsumedCutoff, Instant consumedCutoff, int limit) {
         synchronized (lock) {
+            for (StoredBulkProposal proposal : List.copyOf(proposals.values())) {
+                boolean expiredUnconsumed = proposal.consumedAt() == null
+                        && proposal.expiresAt().isBefore(unconsumedCutoff);
+                boolean consumedAndNotActive = proposal.consumedAt() != null
+                        && !hasActiveExecutionForProposalLocked(proposal.proposalId());
+                if (expiredUnconsumed || consumedAndNotActive) {
+                    purgeProposalPlansLocked(proposal.proposalId());
+                }
+            }
             List<UUID> toDelete = new ArrayList<>();
             for (StoredBulkProposal proposal : proposals.values()) {
                 boolean expiredUnconsumed = proposal.consumedAt() == null
@@ -123,6 +191,14 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
             }
             return toDelete.size();
         }
+    }
+
+    private boolean hasActiveExecutionForProposalLocked(UUID proposalId) {
+        return executions.values().stream()
+                .anyMatch(e -> proposalId.equals(e.proposalId())
+                        && (e.status() == BulkExecutionStatus.QUEUED
+                        || e.status() == BulkExecutionStatus.RUNNING
+                        || e.status() == BulkExecutionStatus.CANCEL_REQUESTED));
     }
 
     @Override
@@ -166,6 +242,7 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                 return new ConfirmReservation.ProposalBlocked();
             }
             if (!proposal.expiresAt().isAfter(now)) {
+                purgeProposalPlansLocked(proposalId);
                 return new ConfirmReservation.ProposalExpired(proposal.expiresAt());
             }
 
@@ -204,7 +281,8 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     proposal.evidence(),
                     proposal.createdAt(),
                     proposal.expiresAt(),
-                    now
+                    now,
+                    proposal.approvalPolicy()
             );
             proposals.put(proposalId, consumed);
 
@@ -232,7 +310,8 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     List.of(),
                     now,
                     now,
-                    null
+                    null,
+                    proposal.actor()
             );
             executions.put(executionId, execution);
             executionItems.put(executionId, new ArrayList<>());
@@ -315,7 +394,8 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     diagnostics == null ? List.of() : List.copyOf(diagnostics),
                     current.createdAt(),
                     effectiveUpdatedAt,
-                    effectiveTerminalAt
+                    effectiveTerminalAt,
+                    current.proposalActor()
             ));
             return true;
         }
@@ -354,7 +434,8 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     current.diagnostics(),
                     current.createdAt(),
                     effectiveUpdatedAt,
-                    current.terminalAt()
+                    current.terminalAt(),
+                    current.proposalActor()
             ));
             return true;
         }
@@ -439,7 +520,8 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     current.diagnostics(),
                     current.createdAt(),
                     effectiveNow,
-                    current.terminalAt()
+                    current.terminalAt(),
+                    current.proposalActor()
             ));
             return true;
         }
@@ -486,7 +568,8 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                     current.diagnostics(),
                     current.createdAt(),
                     effectiveUpdatedAt,
-                    current.terminalAt()
+                    current.terminalAt(),
+                    current.proposalActor()
             ));
             return true;
         }
@@ -534,7 +617,8 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                                     Map.of())),
                             current.createdAt(),
                             effectiveNow,
-                            null
+                            null,
+                            current.proposalActor()
                     ));
                     count++;
                     if (count >= limit) {
