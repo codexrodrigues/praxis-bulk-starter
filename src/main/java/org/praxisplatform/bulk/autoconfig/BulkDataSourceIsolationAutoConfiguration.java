@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
+import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.config.BeanDefinition;
@@ -92,7 +93,9 @@ public class BulkDataSourceIsolationAutoConfiguration {
         String effectiveSchema = StringUtils.hasText(props.getSchema())
                 ? props.getSchema()
                 : rootProperties.getSchema();
-        if (StringUtils.hasText(effectiveSchema)) {
+        if (StringUtils.hasText(effectiveSchema)
+                && (BulkSqlDialect.inferVendorFromUrl(url) != BulkSqlDialect.Vendor.H2
+                || extractSchemaHint(url) != null)) {
             hikari.setSchema(effectiveSchema.trim());
         }
         hikari.setMaximumPoolSize(Math.max(1, props.getMaximumPoolSize()));

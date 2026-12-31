@@ -328,6 +328,20 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
 
     private TranslatedFailure translateBulkExecutionException(BulkExecutionException ex) {
         int code = ex.status().value();
+        if (code >= 500 && code != 503) {
+            return new TranslatedFailure(
+                    BulkItemStatus.INVALID,
+                    new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
+                            "BULK_UNEXPECTED_ERROR",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.target.unexpected",
+                                    "Target could not be processed."),
+                            null,
+                            Map.of()
+                    )
+            );
+        }
         if (code == 403) {
             return new TranslatedFailure(
                     BulkItemStatus.DENIED,

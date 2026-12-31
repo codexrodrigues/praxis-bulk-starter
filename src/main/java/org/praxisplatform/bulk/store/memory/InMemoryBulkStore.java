@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import org.praxisplatform.bulk.engine.BulkMessageResolver;
 import org.praxisplatform.bulk.engine.KeysetCursorCodec;
 import org.praxisplatform.bulk.model.StoredBulkExecution;
 import org.praxisplatform.bulk.model.StoredBulkExecutionItem;
@@ -38,6 +39,15 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
     private final Map<UUID, List<StoredBulkExecutionItem>> executionItems = new ConcurrentHashMap<>();
     private final Map<IdempotencyKey, UUID> executionByIdempotency = new ConcurrentHashMap<>();
     private final Object lock = new Object();
+    private final BulkMessageResolver messageResolver;
+
+    public InMemoryBulkStore() {
+        this(BulkMessageResolver.defaults());
+    }
+
+    public InMemoryBulkStore(BulkMessageResolver messageResolver) {
+        this.messageResolver = messageResolver == null ? BulkMessageResolver.defaults() : messageResolver;
+    }
 
     @Override
     public void saveProposal(StoredBulkProposal proposal, List<StoredBulkProposalItem> items) {
@@ -612,7 +622,9 @@ public class InMemoryBulkStore implements BulkProposalStore, BulkExecutionStore 
                             List.of(new ResourceCommandMessage(
                                     ResourceCommandErrorCategory.UNAVAILABLE,
                                     "BULK_LEASE_EXPIRED",
-                                    "Execution worker lease expired before completion; reconciliation required.",
+                                    messageResolver.resolve(
+                                            "praxis.bulk.execution.lease.expired",
+                                            "Execution worker lease expired before completion; reconciliation required."),
                                     null,
                                     Map.of())),
                             current.createdAt(),

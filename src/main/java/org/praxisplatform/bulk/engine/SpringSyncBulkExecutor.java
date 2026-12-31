@@ -343,7 +343,10 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             return executionStore.findExecution(execution.tenantScope(), execution.resourceKey(), execution.executionId())
                     .map(StoredBulkExecution::toPublicExecution)
                     .orElseThrow(() -> BulkExecutionException.conflict(
-                            "BULK_LEASE_LOST", "Bulk execution lost active ownership lease."));
+                            "BULK_LEASE_LOST",
+                            messageResolver.resolve(
+                                    "praxis.bulk.execution.lease.lost",
+                                    "Bulk execution lost active ownership lease.")));
         }
 
         BulkExecutionTotals totals = new BulkExecutionTotals(
@@ -485,7 +488,10 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                                 execution.tenantScope(), execution.resourceKey(), execution.executionId())
                         .map(StoredBulkExecution::toPublicExecution)
                         .orElseThrow(() -> BulkExecutionException.conflict(
-                                "BULK_LEASE_LOST", "Bulk execution lost active ownership lease."));
+                                "BULK_LEASE_LOST",
+                                messageResolver.resolve(
+                                        "praxis.bulk.execution.lease.lost",
+                                        "Bulk execution lost active ownership lease.")));
             }
         }
         TransactionTemplate txTemplate = new TransactionTemplate(hostTransactionManager);
@@ -619,7 +625,10 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             return executionStore.findExecution(execution.tenantScope(), execution.resourceKey(), execution.executionId())
                     .map(StoredBulkExecution::toPublicExecution)
                     .orElseThrow(() -> BulkExecutionException.conflict(
-                            "BULK_LEASE_LOST", "Bulk execution lost active ownership lease."));
+                            "BULK_LEASE_LOST",
+                            messageResolver.resolve(
+                                    "praxis.bulk.execution.lease.lost",
+                                    "Bulk execution lost active ownership lease.")));
         }
 
         if (batchResult == null) {
