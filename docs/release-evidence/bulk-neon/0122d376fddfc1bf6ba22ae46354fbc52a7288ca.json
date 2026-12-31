@@ -1,0 +1,57 @@
+{
+  "branch_id": "br-red-bar-a4w0ddjp",
+  "cleanup": {
+    "branch_absent": true,
+    "endpoints_absent": true
+  },
+  "commit": "0122d376fddfc1bf6ba22ae46354fbc52a7288ca",
+  "database": "bulk_gate_3036e1363ebb46f9",
+  "endpoint_id": "ep-morning-king-a4ofu6kb",
+  "expires_at": "2026-12-31T04:39:20Z",
+  "finished_utc": "2026-12-31T03:19:09.719105+00:00",
+  "name": "bulk-rc3-gate-0122d376-a7840e4e7a96",
+  "owner": "bulk_ddl_3036e1363ebb46f9",
+  "parent_id": "br-aged-lake-a4eb715l",
+  "pg_version_num": 170012,
+  "project_id": "ancient-leaf-72055027",
+  "runtime": "bulk_run_3036e1363ebb46f9",
+  "started_utc": "2026-12-31T03:09:21.893532+00:00",
+  "status": "passed",
+  "test_counts": {
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0,
+    "tests": 19
+  },
+  "tests": {
+    "org.praxisplatform.bulk.autoconfig.BulkFlywayNeonIT": [
+      "flywayInitializerMigratesSharedSchemaWithPreExistingHostTables"
+    ],
+    "org.praxisplatform.bulk.engine.BulkJpaPersistenceNeonIT": [
+      "atomicDomainCommandHandlerWithRealJpaCommitsAndRollsBackCleanly",
+      "atomicSharedSingleConnectionHikariPoolDoesNotDeadlock",
+      "atomicUniqueConstraintRollbackAtFlushRevertsPriorEntityMutationAndReportsExecutionDiagnostic",
+      "dryRunRollbackLeavesEntitiesUntouchedAndPerItemCommitBumpsHibernateVersion",
+      "hibernateStaleObjectStateAtCommitMapsToVersionConflict",
+      "perItemUniqueConstraintAndBeanValidationAtCommitAreTranslatedAndSanitized",
+      "querySelectionWithRealJpaExcludesIdsRollsBackDryRunAndCommitsConfirmed"
+    ],
+    "org.praxisplatform.bulk.store.jdbc.JdbcBulkStoreNeonIT": [
+      "actorScopedIdempotencyLeaseRenewalAndUpdateGuardAfterExternalReconciliation",
+      "bulkCreateFourEyesCreatedWireIdAndImmediatePlanPurgePersistOnPostgres17",
+      "clockSkewItemTotalsReconciliationStaleReconcilePurgeAndNonRaceErrorPropagation",
+      "concurrencyQuotaRejectionDoesNotConsumeProposal",
+      "concurrentConfirmWithDistinctKeysProducesOneReservationAndSevenConsumed",
+      "concurrentConfirmWithSameIdempotencyKeyProducesOneReservationAndSevenReplays",
+      "incrementalReceiptsPreserveIntegerAndStringWireIdsAndExecutionSurvivesProposalPurge",
+      "reconcileExpiredLeasesBatchesItemTotalsAcrossMultipleExecutions",
+      "reconcileExpiredLeasesTransitionsStaleWorkersToReconciliationRequired",
+      "reusedIdempotencyKeyAcrossDifferentProposalsConflictsWithoutBurningSecondProposal"
+    ],
+    "org.praxisplatform.bulk.store.jdbc.JdbcBulkStorePostgresIT": [
+      "schemaQualifiedConcurrencyQuotasReceiptsAndLeaseReconciliationWorkOnPostgres17"
+    ]
+  },
+  "tls": "verify-full",
+  "tree": "75be38e1f4ef9e23f85c1f2ad2bff928813fe11c"
+}
