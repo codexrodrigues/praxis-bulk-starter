@@ -11,7 +11,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/release -p 'test
 
 ## Prova de persistência
 
-O responsável pela candidata executa `python3 tools/release/bulk_neon_gate.py` em uma árvore limpa, fora do GitHub Actions, com a versão final já presente no POM. A prova usa uma branch Neon PostgreSQL 17 dedicada e cobre 18 métodos de JDBC, JPA, migração Flyway e concorrência. O runner confere cada método executado e a exclusão da branch e dos endpoints antes de emitir o recibo de sucesso. As credenciais da prova ficam na máquina do operador. [Preparação, atribuição e limpeza](RELEASING.md) · [Inventário de testes](tools/release/bulk-neon-tests.json)
+O responsável pela candidata executa `python3 tools/release/bulk_neon_gate.py` em uma árvore limpa, fora do GitHub Actions, com a versão final já presente no POM. A prova usa uma branch Neon PostgreSQL 17 dedicada e cobre 19 métodos de JDBC, JPA, migração Flyway e concorrência. O runner confere cada método executado e a exclusão da branch e dos endpoints antes de emitir o recibo de sucesso. As credenciais da prova ficam na máquina do operador. [Preparação, atribuição e limpeza](RELEASING.md) · [Inventário de testes](tools/release/bulk-neon-tests.json)
 
 ## Pré-tag e publicação
 

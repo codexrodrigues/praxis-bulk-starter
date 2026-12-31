@@ -17,13 +17,27 @@ public record StoredBulkExecutionItem(
         BulkItemStatus status,
         JsonNode facts,
         List<ResourceCommandMessage> diagnostics,
-        Instant recordedAt
+        Instant recordedAt,
+        String createdWireId
 ) {
+    public StoredBulkExecutionItem(
+            UUID executionId,
+            int ordinal,
+            String targetWireId,
+            WireIdType targetWireIdType,
+            BulkItemStatus status,
+            JsonNode facts,
+            List<ResourceCommandMessage> diagnostics,
+            Instant recordedAt
+    ) {
+        this(executionId, ordinal, targetWireId, targetWireIdType, status, facts, diagnostics, recordedAt, null);
+    }
+
     public Object wireIdentity() {
         return targetWireIdType.toWireObject(targetWireId);
     }
 
     public BulkItemResult<Object> toPublicItemResult() {
-        return new BulkItemResult<>(wireIdentity(), status, diagnostics);
+        return new BulkItemResult<>(wireIdentity(), status, diagnostics, createdWireId);
     }
 }

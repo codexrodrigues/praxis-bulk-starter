@@ -10,6 +10,7 @@ import org.praxisplatform.uischema.action.ActionDefinitionRegistry;
 import org.praxisplatform.uischema.annotation.BulkOperation;
 import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
+import org.praxisplatform.uischema.bulk.BulkCreateEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkExecution;
 import org.praxisplatform.uischema.bulk.BulkItemEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkItemResult;
@@ -184,6 +185,23 @@ public abstract class AbstractBulkResourceController<R, ID, F extends GenericFil
         return toResponse(BulkControllerSupport.confirmDomainCommand(
                 this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments, bulkActions,
                 bulkTenantScopeResolver, bulkProperties, actionId, request, idempotencyKey));
+    }
+
+    final ResponseEntity<RestApiResponse<BulkProposal>> evaluateBulkCreateInternal(
+            BulkCreateEvaluationRequest<C> request
+    ) {
+        return toResponse(BulkControllerSupport.evaluateCreate(
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
+                bulkTenantScopeResolver, bulkProperties, request));
+    }
+
+    final ResponseEntity<RestApiResponse<BulkExecution>> confirmBulkCreateInternal(
+            BulkConfirmationRequest request,
+            String idempotencyKey
+    ) {
+        return toResponse(BulkControllerSupport.confirmCreate(
+                this, bulkOperationEngine, bulkOperations, bulkOpenApiDocuments,
+                bulkTenantScopeResolver, bulkProperties, request, idempotencyKey));
     }
 
     private <T> ResponseEntity<RestApiResponse<T>> toResponse(BulkControllerSupport.PayloadAndLinks<T> data) {

@@ -13,6 +13,7 @@ import org.praxisplatform.bulk.model.StoredBulkProposal;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.bulk.test.NeonTestDatabase;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
+import org.praxisplatform.uischema.bulk.BulkApprovalPolicy;
 import org.praxisplatform.uischema.bulk.BulkExecutionMode;
 import org.praxisplatform.uischema.bulk.BulkMode;
 import org.praxisplatform.uischema.bulk.BulkProposalStatus;
@@ -43,7 +44,7 @@ class BulkFlywayNeonIT {
                     .run(context -> {
                         assertThat(context).hasNotFailed();
                         var migration = context.getBean(PraxisBulkAutoConfiguration.BulkFlywayMigrationResult.class);
-                        assertThat(migration.migrationsExecuted()).isEqualTo(1);
+                        assertThat(migration.migrationsExecuted()).isEqualTo(2);
                     });
             assertThat(owner.queryForList("SELECT id FROM " + hostTable, Integer.class)).containsExactly(1);
             assertThat(owner.queryForList("SELECT version FROM " + schema
@@ -79,11 +80,14 @@ class BulkFlywayNeonIT {
                                         List.of(),
                                         now,
                                         now.plusSeconds(600),
-                                        null
+                                        null,
+                                        BulkApprovalPolicy.FOUR_EYES
                                 ),
                                 List.of()
                         );
-                        assertThat(proposalStore.findProposal("default", "hr.items", id)).isPresent();
+                        var loaded = proposalStore.findProposal("default", "hr.items", id);
+                        assertThat(loaded).isPresent();
+                        assertThat(loaded.orElseThrow().effectiveApprovalPolicy()).isEqualTo(BulkApprovalPolicy.FOUR_EYES);
                     });
         }
     }

@@ -3,6 +3,7 @@ package org.praxisplatform.bulk.engine;
 import java.time.Duration;
 import org.praxisplatform.bulk.autoconfig.PraxisBulkProperties;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
+import org.praxisplatform.uischema.bulk.BulkApprovalPolicy;
 
 /**
  * Shared server-owned bulk limit clamps so runtime enforcement and projected {@code BulkExecutionContract}
@@ -16,11 +17,13 @@ public final class BulkLimitsResolver {
     public static final int MAX_REQUEST_BYTES = 8 * 1024 * 1024;
     public static final long MIN_PROPOSAL_TTL_MILLIS = 1L;
     public static final long MAX_PROPOSAL_TTL_MILLIS = 900_000L;
+    public static final long MAX_FOUR_EYES_PROPOSAL_TTL_MILLIS = Duration.ofHours(72).toMillis();
     public static final long MIN_UNIT_DEADLINE_MILLIS = 100L;
     public static final long MAX_UNIT_DEADLINE_MILLIS = 5_000L;
 
     private static final int FALLBACK_REQUEST_BYTES = 131_072;
     private static final long FALLBACK_PROPOSAL_TTL_MILLIS = Duration.ofMinutes(10).toMillis();
+    private static final long FALLBACK_FOUR_EYES_PROPOSAL_TTL_MILLIS = Duration.ofHours(24).toMillis();
     private static final long FALLBACK_UNIT_DEADLINE_MILLIS = Duration.ofSeconds(5).toMillis();
 
     private BulkLimitsResolver() {}
@@ -77,6 +80,30 @@ public final class BulkLimitsResolver {
         }
         long millis = configured != null ? configured.toMillis() : FALLBACK_PROPOSAL_TTL_MILLIS;
         long clamped = Math.max(MIN_PROPOSAL_TTL_MILLIS, Math.min(MAX_PROPOSAL_TTL_MILLIS, millis));
+        return Duration.ofMillis(clamped);
+    }
+
+    public static Duration proposalTtl(
+            PraxisBulkProperties properties,
+            String operationId,
+            BulkApprovalPolicy approvalPolicy
+    ) {
+        if (approvalPolicy != BulkApprovalPolicy.FOUR_EYES) {
+            return proposalTtl(properties, operationId);
+        }
+        Duration configured = null;
+        if (properties != null) {
+            var override = operationId != null ? properties.getOperations().get(operationId) : null;
+            if (override != null && override.getFourEyesProposalTtl() != null) {
+                configured = override.getFourEyesProposalTtl();
+            } else if (override != null && override.getProposalTtl() != null) {
+                configured = override.getProposalTtl();
+            } else {
+                configured = properties.getFourEyesProposalTtl();
+            }
+        }
+        long millis = configured != null ? configured.toMillis() : FALLBACK_FOUR_EYES_PROPOSAL_TTL_MILLIS;
+        long clamped = Math.max(MIN_PROPOSAL_TTL_MILLIS, Math.min(MAX_FOUR_EYES_PROPOSAL_TTL_MILLIS, millis));
         return Duration.ofMillis(clamped);
     }
 

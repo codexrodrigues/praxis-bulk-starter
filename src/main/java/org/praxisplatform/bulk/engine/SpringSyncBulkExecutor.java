@@ -1,5 +1,6 @@
 package org.praxisplatform.bulk.engine;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -14,11 +15,14 @@ import org.praxisplatform.bulk.model.StoredBulkExecution;
 import org.praxisplatform.bulk.model.StoredBulkExecutionItem;
 import org.praxisplatform.bulk.model.StoredBulkProposal;
 import org.praxisplatform.bulk.model.StoredBulkProposalItem;
+import org.praxisplatform.bulk.model.WireIdType;
 import org.praxisplatform.bulk.spi.BulkAtomicCommandHandler;
 import org.praxisplatform.bulk.spi.BulkAuthorizationGuard;
 import org.praxisplatform.bulk.spi.BulkDiagnosticTranslator;
+import org.praxisplatform.bulk.spi.BulkDomainCreateAdapter;
 import org.praxisplatform.bulk.spi.BulkExecutionStore;
 import org.praxisplatform.bulk.spi.BulkExecutor;
+import org.praxisplatform.bulk.spi.BulkIntentRedactor;
 import org.praxisplatform.bulk.spi.BulkProposalStore;
 import org.praxisplatform.bulk.spi.BulkResourceBinding;
 import org.praxisplatform.bulk.store.jdbc.JdbcBulkStore;
@@ -56,6 +60,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
     private final PraxisBulkProperties properties;
     private final boolean allowNestedLeaseRenewal;
     private final BulkMessageResolver messageResolver;
+    private final BulkIntentRedactor intentRedactor;
 
     public SpringSyncBulkExecutor(
             PlatformTransactionManager hostTransactionManager,
@@ -73,7 +78,8 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 diagnosticTranslator,
                 properties,
                 !(executionStore instanceof JdbcBulkStore),
-                BulkMessageResolver.defaults()
+                BulkMessageResolver.defaults(),
+                null
         );
     }
 
@@ -94,7 +100,8 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 diagnosticTranslator,
                 properties,
                 allowNestedLeaseRenewal,
-                BulkMessageResolver.defaults()
+                BulkMessageResolver.defaults(),
+                null
         );
     }
 
@@ -108,6 +115,30 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             boolean allowNestedLeaseRenewal,
             BulkMessageResolver messageResolver
     ) {
+        this(
+                hostTransactionManager,
+                proposalStore,
+                executionStore,
+                authorizationGuard,
+                diagnosticTranslator,
+                properties,
+                allowNestedLeaseRenewal,
+                messageResolver,
+                null
+        );
+    }
+
+    public SpringSyncBulkExecutor(
+            PlatformTransactionManager hostTransactionManager,
+            BulkProposalStore proposalStore,
+            BulkExecutionStore executionStore,
+            BulkAuthorizationGuard authorizationGuard,
+            BulkDiagnosticTranslator diagnosticTranslator,
+            PraxisBulkProperties properties,
+            boolean allowNestedLeaseRenewal,
+            BulkMessageResolver messageResolver,
+            BulkIntentRedactor intentRedactor
+    ) {
         this.hostTransactionManager = Objects.requireNonNull(hostTransactionManager, "hostTransactionManager");
         this.proposalStore = Objects.requireNonNull(proposalStore, "proposalStore");
         this.executionStore = Objects.requireNonNull(executionStore, "executionStore");
@@ -116,6 +147,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
         this.properties = Objects.requireNonNull(properties, "properties");
         this.allowNestedLeaseRenewal = allowNestedLeaseRenewal;
         this.messageResolver = messageResolver == null ? BulkMessageResolver.defaults() : messageResolver;
+        this.intentRedactor = intentRedactor == null ? new DefaultBulkIntentRedactor(new ObjectMapper()) : intentRedactor;
     }
 
     @Override
@@ -222,7 +254,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                                 remaining.targetWireId(),
                                 remaining.targetWireIdType(),
                                 BulkItemStatus.NOT_PROCESSED,
-                                remaining.facts(),
+                                intentRedactor.redactFacts(context, remaining.facts()),
                                 List.of(cancelMsg),
                                 cancelNow
                         ));
@@ -269,9 +301,10 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                         item.targetWireId(),
                         item.targetWireIdType(),
                         outcome.status(),
-                        item.facts(),
-                        outcome.diagnostics(),
-                        Instant.now()
+                        intentRedactor.redactFacts(context, item.facts()),
+                        intentRedactor.redactDiagnostics(context, outcome.diagnostics()),
+                        Instant.now(),
+                        outcome.createdWireId()
                 );
                 try {
                     executionStore.recordItemResult(execution.executionId(), itemRecord);
@@ -339,6 +372,8 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             execDiagnostics = List.of();
         }
 
+        List<ResourceCommandMessage> safeExecDiagnostics =
+                intentRedactor.redactDiagnostics(context, execDiagnostics);
         Instant updatedAt = Instant.now();
         if (updatedAt.isBefore(execution.createdAt())) {
             updatedAt = execution.createdAt();
@@ -348,7 +383,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 execution.executionId(),
                 effectiveStatus,
                 totals,
-                execDiagnostics,
+                safeExecDiagnostics,
                 execution.batchJobExecutionId(),
                 null,
                 updatedAt,
@@ -376,7 +411,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 updatedAt,
                 terminalAt,
                 totals,
-                execDiagnostics
+                safeExecDiagnostics
         );
     }
 
@@ -462,37 +497,39 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
         try {
             batchResult = txTemplate.execute(status -> {
                 try {
-                    for (int i = 0; i < items.size(); i++) {
-                        StoredBulkProposalItem item = items.get(i);
-                        ID domainId = decodeDomainId(binding.identityCodec(), item.wireIdentity());
-                        boolean allowed;
-                        try {
-                            allowed = authorizationGuard.isTargetAllowed(context, domainId);
-                        } catch (RuntimeException failure) {
-                            if (DefaultBulkDiagnosticTranslator.serviceUnavailableCode(failure) == null) {
-                                throw failure;
+                    if (execution.mode() != BulkMode.BULK_CREATE) {
+                        for (int i = 0; i < items.size(); i++) {
+                            StoredBulkProposalItem item = items.get(i);
+                            ID domainId = decodeDomainId(binding.identityCodec(), item.wireIdentity());
+                            boolean allowed;
+                            try {
+                                allowed = authorizationGuard.isTargetAllowed(context, domainId);
+                            } catch (RuntimeException failure) {
+                                if (DefaultBulkDiagnosticTranslator.serviceUnavailableCode(failure) == null) {
+                                    throw failure;
+                                }
+                                status.setRollbackOnly();
+                                var translated = diagnosticTranslator.translate(context, failure);
+                                return AtomicBatchResult.rolledBackAt(items, i, translated.itemStatus(),
+                                        List.of(translated.message()), messageResolver);
                             }
-                            status.setRollbackOnly();
-                            var translated = diagnosticTranslator.translate(context, failure);
-                            return AtomicBatchResult.rolledBackAt(items, i, translated.itemStatus(),
-                                    List.of(translated.message()), messageResolver);
-                        }
-                        if (!allowed) {
-                            status.setRollbackOnly();
-                            return AtomicBatchResult.rolledBackAt(
-                                    items,
-                                    i,
-                                    BulkItemStatus.DENIED,
-                                    List.of(new ResourceCommandMessage(
-                                            ResourceCommandErrorCategory.PERMISSION,
-                                            "BULK_TARGET_UNAVAILABLE",
-                                            messageResolver.resolve(
-                                                    "praxis.bulk.execution.atomic.unauthorized",
-                                                    "Target is not authorized for atomic bulk execution."),
-                                            null,
-                                            Map.of())),
-                                    messageResolver
-                            );
+                            if (!allowed) {
+                                status.setRollbackOnly();
+                                return AtomicBatchResult.rolledBackAt(
+                                        items,
+                                        i,
+                                        BulkItemStatus.DENIED,
+                                        List.of(new ResourceCommandMessage(
+                                                ResourceCommandErrorCategory.PERMISSION,
+                                                "BULK_TARGET_UNAVAILABLE",
+                                                messageResolver.resolve(
+                                                        "praxis.bulk.execution.atomic.unauthorized",
+                                                        "Target is not authorized for atomic bulk execution."),
+                                                null,
+                                                Map.of())),
+                                        messageResolver
+                                );
+                            }
                         }
                     }
 
@@ -619,9 +656,10 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                     item.targetWireId(),
                     item.targetWireIdType(),
                     outcome.status(),
-                    item.facts(),
-                    outcome.diagnostics(),
-                    recordedNow
+                    intentRedactor.redactFacts(context, item.facts()),
+                    intentRedactor.redactDiagnostics(context, outcome.diagnostics()),
+                    recordedNow,
+                    outcome.createdWireId()
             ));
             switch (outcome.status()) {
                 case CONFIRMED -> confirmed++;
@@ -653,11 +691,13 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             effectiveStatus = totals.failures() > 0
                     ? BulkExecutionStatus.COMPLETED_WITH_ERRORS
                     : BulkExecutionStatus.COMPLETED;
-            execDiagnostics = batchResult.executionDiagnostics();
+            execDiagnostics = intentRedactor.redactDiagnostics(context, batchResult.executionDiagnostics());
         }
 
         executionStore.appendItemResults(execution.executionId(), resultRows);
 
+        List<ResourceCommandMessage> safeExecDiagnostics =
+                intentRedactor.redactDiagnostics(context, execDiagnostics);
         Instant updatedAt = Instant.now();
         if (updatedAt.isBefore(execution.createdAt())) {
             updatedAt = execution.createdAt();
@@ -667,7 +707,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 execution.executionId(),
                 effectiveStatus,
                 totals,
-                execDiagnostics,
+                safeExecDiagnostics,
                 execution.batchJobExecutionId(),
                 null,
                 updatedAt,
@@ -695,7 +735,7 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
                 updatedAt,
                 terminalAt,
                 totals,
-                execDiagnostics
+                safeExecDiagnostics
         );
     }
 
@@ -716,6 +756,20 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
             StoredBulkProposalItem item,
             Instant referenceInstant
     ) {
+        if (execution.mode() == BulkMode.BULK_CREATE) {
+            BulkDomainCreateAdapter<ID> createAdapter = binding.createAdapter();
+            if (createAdapter == null) {
+                throw BulkExecutionException.unavailable(
+                        "No BulkDomainCreateAdapter bound for resourceKey: " + execution.resourceKey());
+            }
+            ID createdId = createAdapter.create(
+                    item.plan(),
+                    ResourceMutationContext.bulkConfirmation(BulkMode.BULK_CREATE, referenceInstant)
+            );
+            String createdWireId = encodeCreatedWireId(binding.identityCodec(), createdId);
+            return new ItemOutcome(BulkItemStatus.CONFIRMED, List.of(), createdWireId);
+        }
+
         ID domainId = decodeDomainId(binding.identityCodec(), item.wireIdentity());
         if (!authorizationGuard.isTargetAllowed(context, domainId)) {
             return new ItemOutcome(
@@ -751,6 +805,19 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
     }
 
     @SuppressWarnings("unchecked")
+    private static <WI, ID> String encodeCreatedWireId(BulkIdentityCodec<WI, ID> codec, ID createdId) {
+        if (createdId == null) {
+            return null;
+        }
+        Object wire = codec.encode(createdId);
+        String serialized = WireIdType.serializeWire(wire);
+        if (serialized.length() > 255) {
+            throw new IllegalArgumentException("Created identity exceeds maximum wire length of 255 characters.");
+        }
+        return serialized;
+    }
+
+    @SuppressWarnings("unchecked")
     private static <WI, ID> ID decodeDomainId(BulkIdentityCodec<WI, ID> codec, Object wireIdentity) {
         return codec.decode((WI) wireIdentity);
     }
@@ -759,7 +826,15 @@ public class SpringSyncBulkExecutor implements BulkExecutor {
         return BulkLimitsResolver.unitDeadlineSeconds(properties, operationId);
     }
 
-    private record ItemOutcome(BulkItemStatus status, List<ResourceCommandMessage> diagnostics) {}
+    private record ItemOutcome(
+            BulkItemStatus status,
+            List<ResourceCommandMessage> diagnostics,
+            String createdWireId
+    ) {
+        ItemOutcome(BulkItemStatus status, List<ResourceCommandMessage> diagnostics) {
+            this(status, diagnostics, null);
+        }
+    }
 
     private record AtomicBatchResult(
             boolean leaseLost,

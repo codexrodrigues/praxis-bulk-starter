@@ -34,8 +34,62 @@ public record StoredBulkExecution(
         List<ResourceCommandMessage> diagnostics,
         Instant createdAt,
         Instant updatedAt,
-        Instant terminalAt
+        Instant terminalAt,
+        String proposalActor
 ) {
+    public StoredBulkExecution(
+            UUID executionId,
+            UUID proposalId,
+            String tenantScope,
+            String resourceKey,
+            String operationId,
+            CanonicalOperationRef operationRef,
+            String idempotencyKey,
+            BulkMode mode,
+            BulkExecutionMode executionMode,
+            ActionCollectionAtomicity atomicity,
+            BulkExecutionStatus status,
+            String actor,
+            String correlationId,
+            String ownerInstanceId,
+            Instant leaseExpiresAt,
+            Long batchJobExecutionId,
+            BulkExecutionTotals totals,
+            List<ResourceCommandMessage> diagnostics,
+            Instant createdAt,
+            Instant updatedAt,
+            Instant terminalAt
+    ) {
+        this(
+                executionId,
+                proposalId,
+                tenantScope,
+                resourceKey,
+                operationId,
+                operationRef,
+                idempotencyKey,
+                mode,
+                executionMode,
+                atomicity,
+                status,
+                actor,
+                correlationId,
+                ownerInstanceId,
+                leaseExpiresAt,
+                batchJobExecutionId,
+                totals,
+                diagnostics,
+                createdAt,
+                updatedAt,
+                terminalAt,
+                actor
+        );
+    }
+
+    public String effectiveProposalActor() {
+        return (proposalActor == null || proposalActor.isBlank()) ? actor : proposalActor;
+    }
+
     public BulkExecution toPublicExecution() {
         return new BulkExecution(
                 executionId.toString(),

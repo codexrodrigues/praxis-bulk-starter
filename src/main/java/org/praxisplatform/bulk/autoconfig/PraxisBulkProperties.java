@@ -29,6 +29,7 @@ public class PraxisBulkProperties {
     private int maxPageSize = 200;
     private int maxRequestBytes = 131_072;
     private Duration proposalTtl = Duration.ofMinutes(10);
+    private Duration fourEyesProposalTtl = Duration.ofHours(24);
     private Duration unitDeadline = Duration.ofSeconds(5);
     private Duration executionLeaseDuration = Duration.ofMinutes(5);
     private Duration proposalRetention = Duration.ofHours(24);
@@ -104,6 +105,14 @@ public class PraxisBulkProperties {
             throw new IllegalArgumentException("praxis.bulk.proposal-ttl must be >= 1ms");
         }
         this.proposalTtl = proposalTtl;
+    }
+
+    public Duration getFourEyesProposalTtl() { return fourEyesProposalTtl; }
+    public void setFourEyesProposalTtl(Duration fourEyesProposalTtl) {
+        if (fourEyesProposalTtl == null || fourEyesProposalTtl.compareTo(Duration.ofMillis(1)) < 0) {
+            throw new IllegalArgumentException("praxis.bulk.four-eyes-proposal-ttl must be >= 1ms");
+        }
+        this.fourEyesProposalTtl = fourEyesProposalTtl;
     }
 
     public Duration getUnitDeadline() { return unitDeadline; }
@@ -246,6 +255,7 @@ public class PraxisBulkProperties {
         private Integer maxTargets;
         private Integer maxRequestBytes;
         private Duration proposalTtl;
+        private Duration fourEyesProposalTtl;
         private Duration unitDeadline;
 
         public Boolean getEnabled() { return enabled; }
@@ -270,6 +280,13 @@ public class PraxisBulkProperties {
                 throw new IllegalArgumentException("praxis.bulk.operations.*.proposal-ttl must be >= 1ms");
             }
             this.proposalTtl = proposalTtl;
+        }
+        public Duration getFourEyesProposalTtl() { return fourEyesProposalTtl; }
+        public void setFourEyesProposalTtl(Duration fourEyesProposalTtl) {
+            if (fourEyesProposalTtl != null && fourEyesProposalTtl.compareTo(Duration.ofMillis(1)) < 0) {
+                throw new IllegalArgumentException("praxis.bulk.operations.*.four-eyes-proposal-ttl must be >= 1ms");
+            }
+            this.fourEyesProposalTtl = fourEyesProposalTtl;
         }
         public Duration getUnitDeadline() { return unitDeadline; }
         public void setUnitDeadline(Duration unitDeadline) {

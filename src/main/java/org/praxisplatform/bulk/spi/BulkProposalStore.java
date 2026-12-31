@@ -33,4 +33,11 @@ public interface BulkProposalStore {
     );
 
     int purgeExpiredProposals(Instant unconsumedCutoff, Instant consumedCutoff, int limit);
+
+    /**
+     * Immediately clears transient execution plans ({@code praxis_bulk_proposal_item.plan_json}
+     * and {@code praxis_bulk_proposal.shared_plan_json}) for the given proposal while preserving
+     * redacted audit metadata.
+     */
+    default void purgeProposalPlans(UUID proposalId) {}
 }

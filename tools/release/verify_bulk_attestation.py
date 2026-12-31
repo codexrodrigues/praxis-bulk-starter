@@ -97,12 +97,13 @@ def verify_receipt(attestation, version, tagged=None):
             and receipt["tls"] == "verify-full", "Expected a PostgreSQL 17 run with verified TLS.")
     expected = {name: sorted(methods) for name, methods in inventory.items()}
     observed = {name: sorted(methods) for name, methods in receipt["tests"].items()}
-    require(sum(map(len, expected.values())) == 18 and all(len(set(v)) == len(v) for v in expected.values())
-            and observed == expected, "The 18 required test methods must match the source inventory.")
+    expected_count = sum(map(len, expected.values()))
+    require(expected_count >= 18 and all(len(set(v)) == len(v) for v in expected.values())
+            and observed == expected, f"The {expected_count} required test methods must match the source inventory.")
     counts = receipt["test_counts"]
     require(isinstance(counts, dict) and all(type(value) is int for value in counts.values())
-            and counts == {"tests": 18, "skipped": 0, "errors": 0, "failures": 0},
-            "Expected 18 successful tests, zero skipped, errors or failures.")
+            and counts == {"tests": expected_count, "skipped": 0, "errors": 0, "failures": 0},
+            f"Expected {expected_count} successful tests, zero skipped, errors or failures.")
     return parents
 
 

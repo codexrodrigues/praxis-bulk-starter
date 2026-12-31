@@ -23,9 +23,12 @@ import org.praxisplatform.uischema.action.ActionScope;
 import org.praxisplatform.uischema.annotation.ApiGroup;
 import org.praxisplatform.uischema.annotation.ApiResource;
 import org.praxisplatform.uischema.annotation.BulkOperation;
+import org.praxisplatform.uischema.annotation.WorkflowAction;
+import org.praxisplatform.uischema.bulk.BulkApprovalPolicy;
 import org.praxisplatform.uischema.bulk.BulkCommandEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkConfirmationRequest;
 import org.praxisplatform.uischema.bulk.BulkControllerOperationIds;
+import org.praxisplatform.uischema.bulk.BulkCreateEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkExecution;
 import org.praxisplatform.uischema.bulk.BulkItemEvaluationRequest;
 import org.praxisplatform.uischema.bulk.BulkItemResult;
@@ -117,6 +120,36 @@ final class BulkControllerSupport {
         requireEnabled(properties);
         BulkOperationContext context = updateContext(
                 controller, bulkOperations, tenantResolver, properties, true, BulkMode.PER_ITEM_UPDATE);
+        return executionPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.confirm(context, request, idempotencyKey));
+    }
+
+    static <C> PayloadAndLinks<BulkProposal> evaluateCreate(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            BulkCreateEvaluationRequest<C> request
+    ) {
+        requireEnabled(properties);
+        BulkOperationContext context = createContext(controller, bulkOperations, tenantResolver, properties);
+        enforceHttpRequestSize(properties, context.operationId());
+        return proposalPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.evaluateCreate(context, request));
+    }
+
+    static PayloadAndLinks<BulkExecution> confirmCreate(
+            Object controller,
+            BulkOperationEngine engine,
+            CanonicalOperationResolver bulkOperations,
+            OpenApiDocumentService bulkOpenApiDocuments,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties,
+            BulkConfirmationRequest request,
+            String idempotencyKey
+    ) {
+        requireEnabled(properties);
+        BulkOperationContext context = createContext(controller, bulkOperations, tenantResolver, properties);
         return executionPayload(controller, bulkOperations, bulkOpenApiDocuments, engine.confirm(context, request, idempotencyKey));
     }
 
@@ -268,10 +301,10 @@ final class BulkControllerSupport {
         Class<?> controllerClass = ClassUtils.getUserClass(controller);
         String resourceKey = bulkResourceKey(controller);
         String operationId = BulkControllerOperationIds.updateConfirmationId(controllerClass, items);
-        ActionCollectionAtomicity atomicity = resolveMethodAtomicity(
-                controllerClass,
-                items ? BulkResourceOperation.Role.ITEM_CONFIRMATION : BulkResourceOperation.Role.UNIFORM_CONFIRMATION
-        );
+        BulkResourceOperation.Role confirmationRole =
+                items ? BulkResourceOperation.Role.ITEM_CONFIRMATION : BulkResourceOperation.Role.UNIFORM_CONFIRMATION;
+        ActionCollectionAtomicity atomicity = resolveMethodAtomicity(controllerClass, confirmationRole);
+        BulkApprovalPolicy approvalPolicy = resolveMethodApprovalPolicy(controllerClass, confirmationRole);
         CanonicalOperationRef ref = resolveOperationRef(
                 controller, bulkOperations, operationId, items ? "/bulk/update-items" : "/bulk/update");
         int maxTargets = effectiveConfiguredLimit(properties, operationId, atomicity);
@@ -284,7 +317,38 @@ final class BulkControllerSupport {
                 maxTargets,
                 currentTenantScope(tenantResolver),
                 currentActor(tenantResolver),
-                currentCorrelationId(tenantResolver)
+                currentCorrelationId(tenantResolver),
+                approvalPolicy
+        );
+    }
+
+    private static BulkOperationContext createContext(
+            Object controller,
+            CanonicalOperationResolver bulkOperations,
+            BulkTenantScopeResolver tenantResolver,
+            PraxisBulkProperties properties
+    ) {
+        Class<?> controllerClass = ClassUtils.getUserClass(controller);
+        String resourceKey = bulkResourceKey(controller);
+        String operationId = BulkControllerOperationIds.createConfirmationId(controllerClass);
+        ActionCollectionAtomicity atomicity = resolveMethodAtomicity(
+                controllerClass, BulkResourceOperation.Role.CREATE_CONFIRMATION);
+        BulkApprovalPolicy approvalPolicy = resolveMethodApprovalPolicy(
+                controllerClass, BulkResourceOperation.Role.CREATE_CONFIRMATION);
+        CanonicalOperationRef ref = resolveOperationRef(
+                controller, bulkOperations, operationId, "/bulk/create");
+        int maxTargets = effectiveConfiguredLimit(properties, operationId, atomicity);
+        return new BulkOperationContext(
+                resourceKey,
+                operationId,
+                ref,
+                BulkMode.BULK_CREATE,
+                atomicity,
+                maxTargets,
+                currentTenantScope(tenantResolver),
+                currentActor(tenantResolver),
+                currentCorrelationId(tenantResolver),
+                approvalPolicy
         );
     }
 
@@ -308,6 +372,8 @@ final class BulkControllerSupport {
         ActionDefinition action = matches.getFirst();
         String operationId = action.operation().operationId();
         ActionCollectionAtomicity atomicity = resolveCommandAtomicity(action);
+        BulkApprovalPolicy approvalPolicy = resolveCommandApprovalPolicy(
+                ClassUtils.getUserClass(controller), actionId, operationId);
         int maxTargets = effectiveConfiguredLimit(properties, operationId, atomicity);
         if (action.execution() != null
                 && action.execution().selection() != null
@@ -324,7 +390,8 @@ final class BulkControllerSupport {
                 maxTargets,
                 currentTenantScope(tenantResolver),
                 currentActor(tenantResolver),
-                currentCorrelationId(tenantResolver)
+                currentCorrelationId(tenantResolver),
+                approvalPolicy
         );
     }
 
@@ -338,11 +405,39 @@ final class BulkControllerSupport {
         return ActionCollectionAtomicity.PER_ITEM;
     }
 
+    private static BulkApprovalPolicy resolveCommandApprovalPolicy(
+            Class<?> controllerClass,
+            String actionId,
+            String operationId
+    ) {
+        for (Method method : controllerClass.getMethods()) {
+            if (method.isBridge() || method.isSynthetic()) {
+                continue;
+            }
+            BulkOperation bulkOp = AnnotatedElementUtils.findMergedAnnotation(method, BulkOperation.class);
+            if (bulkOp == null || bulkOp.mode() != BulkMode.DOMAIN_COMMAND) {
+                continue;
+            }
+            WorkflowAction workflowAction = AnnotatedElementUtils.findMergedAnnotation(method, WorkflowAction.class);
+            io.swagger.v3.oas.annotations.Operation openApiOp =
+                    AnnotatedElementUtils.findMergedAnnotation(method, io.swagger.v3.oas.annotations.Operation.class);
+            boolean matchesAction = workflowAction != null && actionId.equals(workflowAction.id());
+            boolean matchesOp = openApiOp != null && operationId.equals(openApiOp.operationId());
+            if (matchesAction || matchesOp) {
+                return bulkOp.approvalPolicy() == null ? BulkApprovalPolicy.SINGLE_OWNER : bulkOp.approvalPolicy();
+            }
+        }
+        return BulkApprovalPolicy.SINGLE_OWNER;
+    }
+
     private static ActionCollectionAtomicity resolveMethodAtomicity(
             Class<?> controllerClass,
             BulkResourceOperation.Role confirmationRole
     ) {
         for (Method method : controllerClass.getMethods()) {
+            if (method.isBridge() || method.isSynthetic()) {
+                continue;
+            }
             BulkResourceOperation role = AnnotatedElementUtils.findMergedAnnotation(method, BulkResourceOperation.class);
             if (role != null && role.value() == confirmationRole) {
                 BulkOperation bulkOp = AnnotatedElementUtils.findMergedAnnotation(method, BulkOperation.class);
@@ -353,6 +448,25 @@ final class BulkControllerSupport {
             }
         }
         return ActionCollectionAtomicity.PER_ITEM;
+    }
+
+    private static BulkApprovalPolicy resolveMethodApprovalPolicy(
+            Class<?> controllerClass,
+            BulkResourceOperation.Role confirmationRole
+    ) {
+        for (Method method : controllerClass.getMethods()) {
+            if (method.isBridge() || method.isSynthetic()) {
+                continue;
+            }
+            BulkResourceOperation role = AnnotatedElementUtils.findMergedAnnotation(method, BulkResourceOperation.class);
+            if (role != null && role.value() == confirmationRole) {
+                BulkOperation bulkOp = AnnotatedElementUtils.findMergedAnnotation(method, BulkOperation.class);
+                if (bulkOp != null && bulkOp.approvalPolicy() != null) {
+                    return bulkOp.approvalPolicy();
+                }
+            }
+        }
+        return BulkApprovalPolicy.SINGLE_OWNER;
     }
 
     private static CanonicalOperationRef resolveOperationRef(

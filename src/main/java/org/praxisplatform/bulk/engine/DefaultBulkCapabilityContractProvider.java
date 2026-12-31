@@ -12,6 +12,7 @@ import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
 import org.praxisplatform.uischema.action.ActionDefinition;
 import org.praxisplatform.uischema.action.ActionExecutionContract;
 import org.praxisplatform.uischema.action.ActionScope;
+import org.praxisplatform.uischema.bulk.BulkApprovalPolicy;
 import org.praxisplatform.uischema.bulk.BulkCapabilityContractProvider;
 import org.praxisplatform.uischema.bulk.BulkControllerOperationIds;
 import org.praxisplatform.uischema.bulk.BulkEditableFields;
@@ -169,6 +170,11 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
                     binding.resourceKey(), binding.confirmationOperationId());
             return null;
         }
+        if (binding.mode() == BulkMode.BULK_CREATE && resourceBinding.createAdapter() == null) {
+            log.debug("Skipping bulk create contract projection for {} / {}: no BulkDomainCreateAdapter registered",
+                    binding.resourceKey(), binding.confirmationOperationId());
+            return null;
+        }
 
         Class<?> controllerType = binding.confirmationHandler().getBeanType();
         BulkResourceOperations declaration =
@@ -209,7 +215,7 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
         BulkExecutionContract.Operation cancelOp = bodylessOperation(snapshot, cancelRef);
 
         BulkExecutionContract.EditableFields editableFields = null;
-        if (binding.mode() != BulkMode.DOMAIN_COMMAND) {
+        if (binding.mode().requiresUpdateSource()) {
             editableFields = resolveEditableFields(binding, resourceBinding, snapshot);
             if (editableFields == null) {
                 return null;
@@ -234,8 +240,11 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
                         ? List.of(BulkSelectionMode.EXPLICIT, BulkSelectionMode.QUERY)
                         : List.of(BulkSelectionMode.EXPLICIT);
 
+        BulkApprovalPolicy approvalPolicy = binding.approvalPolicy() == null
+                ? BulkApprovalPolicy.SINGLE_OWNER
+                : binding.approvalPolicy();
         BulkExecutionContract.Limits limits = resolveLimits(
-                binding.confirmationOperationId(), binding.atomicity(), action);
+                binding.confirmationOperationId(), binding.atomicity(), approvalPolicy, action);
 
         return new BulkExecutionContract(
                 binding.mode(),
@@ -251,7 +260,8 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
                 binding.atomicity(),
                 limits,
                 parametersPointer,
-                editableFields
+                editableFields,
+                approvalPolicy
         );
     }
 
@@ -339,6 +349,7 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
     private BulkExecutionContract.Limits resolveLimits(
             String operationId,
             ActionCollectionAtomicity atomicity,
+            BulkApprovalPolicy approvalPolicy,
             ActionDefinition action
     ) {
         Integer actionMaxItems = (action != null
@@ -348,7 +359,7 @@ public class DefaultBulkCapabilityContractProvider implements BulkCapabilityCont
                 : null;
         int maxTargets = BulkLimitsResolver.maxTargets(properties, operationId, atomicity, actionMaxItems);
         int maxRequestBytes = BulkLimitsResolver.maxRequestBytes(properties, operationId);
-        long ttlMillis = BulkLimitsResolver.proposalTtl(properties, operationId).toMillis();
+        long ttlMillis = BulkLimitsResolver.proposalTtl(properties, operationId, approvalPolicy).toMillis();
         long deadlineMillis = BulkLimitsResolver.unitDeadline(properties, operationId).toMillis();
 
         return new BulkExecutionContract.Limits(maxTargets, maxRequestBytes, ttlMillis, deadlineMillis);

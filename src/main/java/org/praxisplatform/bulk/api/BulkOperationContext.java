@@ -2,6 +2,7 @@ package org.praxisplatform.bulk.api;
 
 import java.util.Objects;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
+import org.praxisplatform.uischema.bulk.BulkApprovalPolicy;
 import org.praxisplatform.uischema.bulk.BulkMode;
 import org.praxisplatform.uischema.openapi.CanonicalOperationRef;
 
@@ -17,7 +18,8 @@ public record BulkOperationContext(
         int maxTargets,
         String tenantScope,
         String actor,
-        String correlationId
+        String correlationId,
+        BulkApprovalPolicy approvalPolicy
 ) {
     public BulkOperationContext {
         if (resourceKey == null || resourceKey.isBlank()) {
@@ -50,6 +52,7 @@ public record BulkOperationContext(
         if (actor == null || actor.isBlank()) {
             throw new IllegalArgumentException("actor must not be blank");
         }
+        actor = actor.trim();
         if (actor.length() > 160) {
             throw new IllegalArgumentException("actor must not exceed 160 characters");
         }
@@ -59,6 +62,34 @@ public record BulkOperationContext(
             String trimmed = correlationId.trim();
             correlationId = trimmed.length() > 128 ? trimmed.substring(0, 128) : trimmed;
         }
+        if (approvalPolicy == null) {
+            approvalPolicy = BulkApprovalPolicy.SINGLE_OWNER;
+        }
+    }
+
+    public BulkOperationContext(
+            String resourceKey,
+            String operationId,
+            CanonicalOperationRef operationRef,
+            BulkMode mode,
+            ActionCollectionAtomicity atomicity,
+            int maxTargets,
+            String tenantScope,
+            String actor,
+            String correlationId
+    ) {
+        this(
+                resourceKey,
+                operationId,
+                operationRef,
+                mode,
+                atomicity,
+                maxTargets,
+                tenantScope,
+                actor,
+                correlationId,
+                BulkApprovalPolicy.SINGLE_OWNER
+        );
     }
 
     public BulkOperationContext(
@@ -71,6 +102,17 @@ public record BulkOperationContext(
             String tenantScope,
             String actor
     ) {
-        this(resourceKey, operationId, operationRef, mode, atomicity, maxTargets, tenantScope, actor, null);
+        this(
+                resourceKey,
+                operationId,
+                operationRef,
+                mode,
+                atomicity,
+                maxTargets,
+                tenantScope,
+                actor,
+                null,
+                BulkApprovalPolicy.SINGLE_OWNER
+        );
     }
 }

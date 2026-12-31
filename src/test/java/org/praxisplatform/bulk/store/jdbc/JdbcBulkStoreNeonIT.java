@@ -35,6 +35,7 @@ import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.Proposa
 import org.praxisplatform.bulk.spi.BulkExecutionStore.ConfirmReservation.Reserved;
 import org.praxisplatform.bulk.test.NeonTestDatabase;
 import org.praxisplatform.uischema.action.ActionCollectionAtomicity;
+import org.praxisplatform.uischema.bulk.BulkApprovalPolicy;
 import org.praxisplatform.uischema.bulk.BulkExecution;
 import org.praxisplatform.uischema.bulk.BulkExecutionMode;
 import org.praxisplatform.uischema.bulk.BulkExecutionStatus;
@@ -378,6 +379,119 @@ class JdbcBulkStoreNeonIT {
 
         StoredBulkExecution after3 = store.findExecution("tenant-a", "hr.items", id3).orElseThrow();
         assertThat(after3.status()).isEqualTo(BulkExecutionStatus.RUNNING);
+    }
+
+    @Test
+    void bulkCreateFourEyesCreatedWireIdAndImmediatePlanPurgePersistOnPostgres17() {
+        Instant t0 = Instant.parse("2026-10-01T15:00:00Z");
+        UUID proposalId = UUID.randomUUID();
+        store.saveProposal(
+                new StoredBulkProposal(
+                        proposalId,
+                        "tenant-a",
+                        "hr.people",
+                        "hr.people.bulk.create",
+                        new CanonicalOperationRef("hr", "hr.people.bulk.create", "/api/people/bulk/create", "POST"),
+                        BulkMode.BULK_CREATE,
+                        BulkExecutionMode.SYNC,
+                        ActionCollectionAtomicity.PER_ITEM,
+                        BulkProposalStatus.READY,
+                        "alice",
+                        "corr-create",
+                        2,
+                        new BulkProposalTotals(2, 2, 2, 0),
+                        mapper.createObjectNode().put("mode", "BULK_CREATE").put("targetCount", 2),
+                        mapper.createObjectNode().put("sharedSecret", "transient"),
+                        List.of(),
+                        List.of(),
+                        t0,
+                        t0.plusSeconds(86_400),
+                        null,
+                        BulkApprovalPolicy.FOUR_EYES
+                ),
+                List.of(
+                        new StoredBulkProposalItem(
+                                proposalId, 0, "row:0", WireIdType.STRING, null,
+                                BulkProposalItemResult.Decision.EXECUTABLE,
+                                mapper.createObjectNode().put("nome", "Maria"), null, List.of()),
+                        new StoredBulkProposalItem(
+                                proposalId, 1, "row:1", WireIdType.STRING, null,
+                                BulkProposalItemResult.Decision.EXECUTABLE,
+                                mapper.createObjectNode().put("nome", "Joao"), null, List.of())
+                )
+        );
+
+        StoredBulkProposal loaded = store.findProposal("tenant-a", "hr.people", proposalId).orElseThrow();
+        assertThat(loaded.mode()).isEqualTo(BulkMode.BULK_CREATE);
+        assertThat(loaded.effectiveApprovalPolicy()).isEqualTo(BulkApprovalPolicy.FOUR_EYES);
+
+        ConfirmReservation reserved = store.reserveConfirmation(
+                "tenant-a", "hr.people", "hr.people.bulk.create", proposalId, "k-create-1",
+                "bob", "corr-approve", "pod-1", t0.plusSeconds(300), 10, 50, t0.plusSeconds(10));
+        assertThat(reserved).isInstanceOf(Reserved.class);
+        StoredBulkExecution execution = ((Reserved) reserved).execution();
+        assertThat(execution.mode()).isEqualTo(BulkMode.BULK_CREATE);
+        assertThat(execution.actor()).isEqualTo("bob");
+        assertThat(execution.proposalActor()).isEqualTo("alice");
+
+        store.purgeProposalPlans(proposalId);
+        StoredBulkProposal afterPurge = store.findProposal("tenant-a", "hr.people", proposalId).orElseThrow();
+        assertThat(afterPurge.sharedPlan()).isNull();
+        assertThat(store.findProposalItems("tenant-a", "hr.people", proposalId, 10, null).content())
+                .allSatisfy(item -> assertThat(item.plan()).isNull());
+
+        store.appendItemResults(execution.executionId(), List.of(
+                new StoredBulkExecutionItem(
+                        execution.executionId(), 0, "row:0", WireIdType.STRING,
+                        BulkItemStatus.CONFIRMED, null, List.of(), t0.plusSeconds(11), "1001"),
+                new StoredBulkExecutionItem(
+                        execution.executionId(), 1, "row:1", WireIdType.STRING,
+                        BulkItemStatus.CONFIRMED, null, List.of(), t0.plusSeconds(12), "1002")
+        ));
+        List<StoredBulkExecutionItem> results = store.findExecutionItems(
+                "tenant-a", "hr.people", execution.executionId(), 10, null).content();
+        assertThat(results).extracting(StoredBulkExecutionItem::targetWireId).containsExactly("row:0", "row:1");
+        assertThat(results).extracting(StoredBulkExecutionItem::createdWireId).containsExactly("1001", "1002");
+        assertThat(results).extracting(item -> item.toPublicItemResult().createdId()).containsExactly("1001", "1002");
+
+        // Expired proposal immediately purges plan_json and shared_plan_json on confirmation attempt
+        UUID expiredProposalId = UUID.randomUUID();
+        store.saveProposal(
+                new StoredBulkProposal(
+                        expiredProposalId,
+                        "tenant-a",
+                        "hr.people",
+                        "hr.people.bulk.create",
+                        new CanonicalOperationRef("hr", "hr.people.bulk.create", "/api/people/bulk/create", "POST"),
+                        BulkMode.BULK_CREATE,
+                        BulkExecutionMode.SYNC,
+                        ActionCollectionAtomicity.PER_ITEM,
+                        BulkProposalStatus.READY,
+                        "alice",
+                        null,
+                        1,
+                        new BulkProposalTotals(1, 1, 1, 0),
+                        mapper.createObjectNode().put("mode", "BULK_CREATE"),
+                        mapper.createObjectNode().put("shared", "sensitive"),
+                        List.of(),
+                        List.of(),
+                        t0,
+                        t0.plusSeconds(5),
+                        null,
+                        BulkApprovalPolicy.FOUR_EYES
+                ),
+                List.of(new StoredBulkProposalItem(
+                        expiredProposalId, 0, "row:0", WireIdType.STRING, null,
+                        BulkProposalItemResult.Decision.EXECUTABLE,
+                        mapper.createObjectNode().put("cpf", "123.456.789-01"), null, List.of()))
+        );
+        ConfirmReservation expired = store.reserveConfirmation(
+                "tenant-a", "hr.people", "hr.people.bulk.create", expiredProposalId, "k-expired",
+                "bob", null, "pod-1", t0.plusSeconds(300), 10, 50, t0.plusSeconds(60));
+        assertThat(expired).isInstanceOf(ConfirmReservation.ProposalExpired.class);
+        assertThat(store.findProposal("tenant-a", "hr.people", expiredProposalId).orElseThrow().sharedPlan()).isNull();
+        assertThat(store.findProposalItems("tenant-a", "hr.people", expiredProposalId, 10, null).content().getFirst().plan())
+                .isNull();
     }
 
     private UUID saveSampleProposal(Instant now) {
