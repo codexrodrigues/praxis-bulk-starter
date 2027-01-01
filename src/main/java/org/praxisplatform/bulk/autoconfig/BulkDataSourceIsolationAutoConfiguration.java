@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
+import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.config.BeanDefinition;
@@ -92,7 +93,9 @@ public class BulkDataSourceIsolationAutoConfiguration {
         String effectiveSchema = StringUtils.hasText(props.getSchema())
                 ? props.getSchema()
                 : rootProperties.getSchema();
-        if (StringUtils.hasText(effectiveSchema)) {
+        if (StringUtils.hasText(effectiveSchema)
+                && (BulkSqlDialect.inferVendorFromUrl(url) != BulkSqlDialect.Vendor.H2
+                || extractSchemaHint(url) != null)) {
             hikari.setSchema(effectiveSchema.trim());
         }
         hikari.setMaximumPoolSize(Math.max(1, props.getMaximumPoolSize()));
@@ -150,8 +153,6 @@ public class BulkDataSourceIsolationAutoConfiguration {
     );
     private static final Pattern PG_SCHEMA_HINT =
             Pattern.compile("(?:^|[?&])currentSchema=([^&;#]+)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern H2_SCHEMA_HINT =
-            Pattern.compile(";SCHEMA=([^;&?#]+)", Pattern.CASE_INSENSITIVE);
 
     private static void markNonBulkPrimary(
             ConfigurableListableBeanFactory beanFactory,
@@ -249,11 +250,7 @@ public class BulkDataSourceIsolationAutoConfiguration {
             int comma = decoded.indexOf(',');
             return comma >= 0 ? trimToNull(decoded.substring(0, comma)) : decoded;
         }
-        Matcher h2 = H2_SCHEMA_HINT.matcher(jdbcUrl);
-        if (h2.find()) {
-            return trimToNull(h2.group(1));
-        }
-        return null;
+        return BulkSqlDialect.extractH2SchemaHint(jdbcUrl);
     }
 
     private static String normalizeSchema(String schema) {

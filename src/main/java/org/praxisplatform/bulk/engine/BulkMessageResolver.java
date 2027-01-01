@@ -12,25 +12,37 @@ import org.springframework.context.support.ResourceBundleMessageSource;
  * Thread-safe message resolver backing native localization of bulk proposals, executions, and
  * diagnostic failures.
  *
- * <p>Reads the active request locale from {@link LocaleContextHolder#getLocaleContext()} (never
- * {@link LocaleContextHolder#getLocale()}, which silently falls back to the JVM default locale)
- * and falls back explicitly to {@code defaultLocale} ({@code praxis.bulk.i18n.default-locale},
- * defaulting to {@link Locale#ENGLISH}).</p>
+ * <p>In {@link LocaleMode#REQUEST} (the default), reads the active request locale from
+ * {@link LocaleContextHolder#getLocaleContext()} (never {@link LocaleContextHolder#getLocale()},
+ * which silently falls back to the JVM default locale) and falls back explicitly to
+ * {@code defaultLocale} ({@code praxis.bulk.i18n.default-locale}, defaulting to
+ * {@link Locale#ENGLISH}). In {@link LocaleMode#FIXED}, always resolves messages using
+ * {@code defaultLocale}, ignoring request {@link LocaleContext} and JVM default locale.</p>
  */
 public final class BulkMessageResolver {
+
+    /** Controls how {@link BulkMessageResolver} selects the active locale per message lookup. */
+    public enum LocaleMode {
+        /** Uses the active {@link LocaleContextHolder#getLocaleContext()} locale, falling back to {@code defaultLocale}. */
+        REQUEST,
+        /** Always uses {@code defaultLocale}, ignoring request {@link LocaleContext} and JVM default locale. */
+        FIXED
+    }
 
     /** Classpath resource bundle basename shipped by {@code praxis-bulk-starter}. */
     public static final String DEFAULT_BASENAME = "messages/praxis-bulk";
 
     private static final BulkMessageResolver DEFAULTS =
-            new BulkMessageResolver(createDefaultMessageSource(), null, Locale.ENGLISH);
+            new BulkMessageResolver(createDefaultMessageSource(), null, Locale.ENGLISH, LocaleMode.REQUEST);
 
     private final MessageSource bulkMessageSource;
     private final @Nullable MessageSource hostOverrideMessageSource;
     private final Locale defaultLocale;
+    private final LocaleMode localeMode;
 
     /**
-     * Creates a resolver backed by {@code bulkMessageSource} and an optional host override.
+     * Creates a resolver backed by {@code bulkMessageSource} and an optional host override using
+     * {@link LocaleMode#REQUEST}.
      *
      * @param bulkMessageSource starter message source (must not be {@code null})
      * @param hostOverrideMessageSource optional host-provided {@link MessageSource} checked first
@@ -41,11 +53,30 @@ public final class BulkMessageResolver {
             @Nullable MessageSource hostOverrideMessageSource,
             @Nullable Locale defaultLocale
     ) {
+        this(bulkMessageSource, hostOverrideMessageSource, defaultLocale, LocaleMode.REQUEST);
+    }
+
+    /**
+     * Creates a resolver backed by {@code bulkMessageSource}, an optional host override, and an
+     * explicit {@link LocaleMode}.
+     *
+     * @param bulkMessageSource starter message source (must not be {@code null})
+     * @param hostOverrideMessageSource optional host-provided {@link MessageSource} checked first
+     * @param defaultLocale explicit fallback/fixed locale (defaults to {@link Locale#ENGLISH})
+     * @param localeMode locale resolution mode (defaults to {@link LocaleMode#REQUEST})
+     */
+    public BulkMessageResolver(
+            MessageSource bulkMessageSource,
+            @Nullable MessageSource hostOverrideMessageSource,
+            @Nullable Locale defaultLocale,
+            @Nullable LocaleMode localeMode
+    ) {
         this.bulkMessageSource = Objects.requireNonNull(bulkMessageSource, "bulkMessageSource is required");
         this.hostOverrideMessageSource = hostOverrideMessageSource == bulkMessageSource
                 ? null
                 : hostOverrideMessageSource;
         this.defaultLocale = defaultLocale == null ? Locale.ENGLISH : defaultLocale;
+        this.localeMode = localeMode == null ? LocaleMode.REQUEST : localeMode;
     }
 
     /** Returns a shared default resolver configured for {@link Locale#ENGLISH}. */
@@ -66,13 +97,21 @@ public final class BulkMessageResolver {
         return source;
     }
 
-    /** Returns the explicit fallback locale used when no {@link LocaleContext} is bound. */
+    /** Returns the explicit fallback locale used when no {@link LocaleContext} is bound or when {@link LocaleMode#FIXED} is active. */
     public Locale defaultLocale() {
         return defaultLocale;
     }
 
-    /** Resolves the active locale from {@link LocaleContextHolder#getLocaleContext()} or {@link #defaultLocale()}. */
+    /** Returns the configured locale resolution mode. */
+    public LocaleMode localeMode() {
+        return localeMode;
+    }
+
+    /** Resolves the active locale according to {@link #localeMode()}. */
     public Locale resolveLocale() {
+        if (localeMode == LocaleMode.FIXED) {
+            return defaultLocale;
+        }
         LocaleContext context = LocaleContextHolder.getLocaleContext();
         if (context != null && context.getLocale() != null) {
             return context.getLocale();

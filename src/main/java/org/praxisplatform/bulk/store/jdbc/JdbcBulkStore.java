@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.praxisplatform.bulk.engine.BulkMessageResolver;
 import org.praxisplatform.bulk.engine.KeysetCursorCodec;
 import org.praxisplatform.bulk.model.StoredBulkExecution;
 import org.praxisplatform.bulk.model.StoredBulkExecutionItem;
@@ -64,6 +65,7 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
     private final TransactionTemplate txTemplate;
     private final BulkSqlDialect dialect;
     private final ObjectMapper mapper;
+    private final BulkMessageResolver messageResolver;
 
     private final String proposalTable;
     private final String proposalItemTable;
@@ -76,12 +78,23 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             BulkSqlDialect dialect,
             ObjectMapper mapper
     ) {
+        this(jdbc, transactionManager, dialect, mapper, BulkMessageResolver.defaults());
+    }
+
+    public JdbcBulkStore(
+            NamedParameterJdbcTemplate jdbc,
+            PlatformTransactionManager transactionManager,
+            BulkSqlDialect dialect,
+            ObjectMapper mapper,
+            BulkMessageResolver messageResolver
+    ) {
         this.jdbc = Objects.requireNonNull(jdbc, "jdbc is required");
         Objects.requireNonNull(transactionManager, "transactionManager is required");
         this.txTemplate = new TransactionTemplate(transactionManager);
         this.txTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.dialect = Objects.requireNonNull(dialect, "dialect is required");
         this.mapper = Objects.requireNonNull(mapper, "mapper is required");
+        this.messageResolver = messageResolver == null ? BulkMessageResolver.defaults() : messageResolver;
         this.proposalTable = dialect.table("praxis_bulk_proposal");
         this.proposalItemTable = dialect.table("praxis_bulk_proposal_item");
         this.executionTable = dialect.table("praxis_bulk_execution");
@@ -810,7 +823,9 @@ public class JdbcBulkStore implements BulkProposalStore, BulkExecutionStore {
             String diagJson = writeJson(List.of(new ResourceCommandMessage(
                     ResourceCommandErrorCategory.UNAVAILABLE,
                     "BULK_LEASE_EXPIRED",
-                    "Execution worker lease expired before completion; reconciliation required.",
+                    messageResolver.resolve(
+                            "praxis.bulk.execution.lease.expired",
+                            "Execution worker lease expired before completion; reconciliation required."),
                     null,
                     Map.of()
             )));

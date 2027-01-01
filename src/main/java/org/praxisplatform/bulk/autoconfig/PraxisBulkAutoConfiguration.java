@@ -78,7 +78,6 @@ import jakarta.validation.Validator;
 import java.util.ArrayList;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.boot.LazyInitializationExcludeFilter;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -136,19 +135,16 @@ public class PraxisBulkAutoConfiguration {
                         || (beanType != null && BulkFlywayMigrationResult.class.isAssignableFrom(beanType));
     }
 
-    @Bean(name = "praxisBulkMessageSource")
-    @ConditionalOnMissingBean(name = "praxisBulkMessageSource")
-    public MessageSource praxisBulkMessageSource() {
-        return BulkMessageResolver.createDefaultMessageSource();
-    }
-
     @Bean
     @ConditionalOnMissingBean
     public BulkMessageResolver praxisBulkMessageResolver(
-            @Qualifier("praxisBulkMessageSource") MessageSource bulkMessageSource,
             ListableBeanFactory beanFactory,
             PraxisBulkProperties properties
     ) {
+        MessageSource bulkMessageSource = (beanFactory.containsBean("praxisBulkMessageSource")
+                && beanFactory.isTypeMatch("praxisBulkMessageSource", MessageSource.class))
+                ? beanFactory.getBean("praxisBulkMessageSource", MessageSource.class)
+                : BulkMessageResolver.createDefaultMessageSource();
         MessageSource hostOverride = null;
         if (beanFactory.containsBean("messageSource")
                 && beanFactory.isTypeMatch("messageSource", MessageSource.class)) {
@@ -160,7 +156,8 @@ public class PraxisBulkAutoConfiguration {
         return new BulkMessageResolver(
                 bulkMessageSource,
                 hostOverride,
-                properties.getI18n().getDefaultLocale());
+                properties.getI18n().getDefaultLocale(),
+                properties.getI18n().getLocaleMode());
     }
 
     @Bean
@@ -270,8 +267,8 @@ public class PraxisBulkAutoConfiguration {
     static class MemoryStoreConfiguration {
         @Bean
         @ConditionalOnMissingBean({BulkProposalStore.class, BulkExecutionStore.class})
-        public InMemoryBulkStore inMemoryBulkStore() {
-            return new InMemoryBulkStore();
+        public InMemoryBulkStore inMemoryBulkStore(ObjectProvider<BulkMessageResolver> messageResolverProvider) {
+            return new InMemoryBulkStore(messageResolverProvider.getIfAvailable(BulkMessageResolver::defaults));
         }
     }
 
@@ -320,11 +317,21 @@ public class PraxisBulkAutoConfiguration {
             String effectiveUrl = hasIsolatedBulkUrl
                     ? bulkUrl.trim()
                     : environment.getProperty("spring.datasource.url");
-            if (properties.getDialect() == null && !StringUtils.hasText(effectiveUrl)) {
+            if (!StringUtils.hasText(effectiveUrl)
+                    && (properties.getDialect() == null || properties.getDialect() == BulkSqlDialect.Vendor.H2)) {
                 effectiveUrl = extractConfiguredJdbcUrl(resolveBulkDataSource(beanFactory));
             }
             String effectiveSchema = resolveEffectiveSchema(properties, effectiveUrl, hasIsolatedBulkUrl);
-            return BulkSqlDialect.resolve(properties.getDialect(), effectiveUrl, effectiveSchema);
+            BulkSqlDialect dialect = BulkSqlDialect.resolve(properties.getDialect(), effectiveUrl, effectiveSchema);
+            if (dialect.vendor() == BulkSqlDialect.Vendor.H2
+                    && dialect.schema() != null
+                    && BulkDataSourceIsolationAutoConfiguration.extractSchemaHint(effectiveUrl) == null) {
+                log.debug(
+                        "Ignoring configured bulk schema '{}' for H2 because the JDBC URL does not specify ';SCHEMA='.",
+                        dialect.schema());
+                return new BulkSqlDialect(BulkSqlDialect.Vendor.H2, null);
+            }
+            return dialect;
         }
 
         @Bean
@@ -333,7 +340,8 @@ public class PraxisBulkAutoConfiguration {
                 ListableBeanFactory beanFactory,
                 BulkSqlDialect dialect,
                 ObjectMapper mapper,
-                ObjectProvider<BulkFlywayMigrationResult> ignoredMigrationOrder
+                ObjectProvider<BulkFlywayMigrationResult> ignoredMigrationOrder,
+                ObjectProvider<BulkMessageResolver> messageResolverProvider
         ) {
             // Ensure optional Flyway initializer runs before store bean consumers touch tables.
             ignoredMigrationOrder.getIfAvailable();
@@ -345,7 +353,12 @@ public class PraxisBulkAutoConfiguration {
                     ? beanFactory.getBean("bulkNamedParameterJdbcTemplate", NamedParameterJdbcTemplate.class)
                     : new NamedParameterJdbcTemplate(bulkDs);
             PlatformTransactionManager bulkTx = resolveBulkTransactionManager(beanFactory, bulkDs);
-            return new JdbcBulkStore(bulkJdbc, bulkTx, dialect, mapper);
+            return new JdbcBulkStore(
+                    bulkJdbc,
+                    bulkTx,
+                    dialect,
+                    mapper,
+                    messageResolverProvider.getIfAvailable(BulkMessageResolver::defaults));
         }
     }
 
@@ -371,7 +384,7 @@ public class PraxisBulkAutoConfiguration {
             BulkAuthorizationGuard authorizationGuard,
             BulkDiagnosticTranslator diagnosticTranslator,
             PraxisBulkProperties properties,
-            BulkMessageResolver messageResolver,
+            ObjectProvider<BulkMessageResolver> messageResolverProvider,
             BulkIntentRedactor intentRedactor
     ) {
         PlatformTransactionManager hostTx = resolveHostTransactionManager(beanFactory);
@@ -384,7 +397,7 @@ public class PraxisBulkAutoConfiguration {
                 diagnosticTranslator,
                 properties,
                 allowNestedLeaseRenewal,
-                messageResolver,
+                messageResolverProvider.getIfAvailable(BulkMessageResolver::defaults),
                 intentRedactor
         );
     }
@@ -480,8 +493,10 @@ public class PraxisBulkAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
-    public BulkExceptionHandler bulkExceptionHandler() {
-        return new BulkExceptionHandler();
+    public BulkExceptionHandler bulkExceptionHandler(
+            ObjectProvider<BulkMessageResolver> messageResolverProvider
+    ) {
+        return new BulkExceptionHandler(messageResolverProvider.getIfAvailable(BulkMessageResolver::defaults));
     }
 
     @Configuration(proxyBeanMethods = false)
@@ -864,7 +879,8 @@ public class PraxisBulkAutoConfiguration {
             if (trimmed.isEmpty() || trimmed.length() > 128) {
                 throw BulkExecutionException.badRequest(
                         "BULK_TENANT_SCOPE_INVALID",
-                        "Tenant scope header is invalid or exceeds 128 characters.");
+                        "Tenant scope header is invalid or exceeds 128 characters.")
+                        .withMessageKey("praxis.bulk.protocol.tenant.scope.invalid");
             }
             return trimmed;
         }

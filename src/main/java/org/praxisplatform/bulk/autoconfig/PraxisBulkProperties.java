@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import org.praxisplatform.bulk.engine.BulkMessageResolver;
 import org.praxisplatform.bulk.store.jdbc.BulkSqlDialect;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -221,10 +222,16 @@ public class PraxisBulkProperties {
 
     public static class I18nProperties {
         private Locale defaultLocale = Locale.ENGLISH;
+        private BulkMessageResolver.LocaleMode localeMode = BulkMessageResolver.LocaleMode.REQUEST;
 
         public Locale getDefaultLocale() { return defaultLocale; }
         public void setDefaultLocale(Locale defaultLocale) {
             this.defaultLocale = defaultLocale == null ? Locale.ENGLISH : defaultLocale;
+        }
+
+        public BulkMessageResolver.LocaleMode getLocaleMode() { return localeMode; }
+        public void setLocaleMode(BulkMessageResolver.LocaleMode localeMode) {
+            this.localeMode = localeMode == null ? BulkMessageResolver.LocaleMode.REQUEST : localeMode;
         }
     }
 

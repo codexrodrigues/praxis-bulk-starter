@@ -4,6 +4,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
@@ -23,6 +24,7 @@ public final class BulkSqlDialect {
     }
 
     private static final Pattern SAFE_IDENTIFIER = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
+    private static final Pattern H2_SCHEMA_HINT = Pattern.compile(";SCHEMA=([^;&?#]+)", Pattern.CASE_INSENSITIVE);
 
     private final Vendor vendor;
     private final String schema;
@@ -89,7 +91,29 @@ public final class BulkSqlDialect {
      */
     public static BulkSqlDialect resolve(Vendor explicitVendor, String jdbcUrl, String schema) {
         Vendor vendor = explicitVendor != null ? explicitVendor : inferVendorFromUrl(jdbcUrl);
-        return new BulkSqlDialect(vendor, schema);
+        String effectiveSchema = schema;
+        if (vendor == Vendor.H2 && explicitVendor == null && extractH2SchemaHint(jdbcUrl) == null) {
+            effectiveSchema = null;
+        }
+        return new BulkSqlDialect(vendor, effectiveSchema);
+    }
+
+    /**
+     * Extracts the schema specified via an H2 {@code ;SCHEMA=...} JDBC URL parameter, if present.
+     *
+     * @param jdbcUrl JDBC URL (nullable)
+     * @return trimmed schema name, or {@code null} when absent or blank
+     */
+    public static String extractH2SchemaHint(String jdbcUrl) {
+        if (jdbcUrl == null || jdbcUrl.isBlank()) {
+            return null;
+        }
+        Matcher matcher = H2_SCHEMA_HINT.matcher(jdbcUrl);
+        if (!matcher.find()) {
+            return null;
+        }
+        String raw = matcher.group(1);
+        return (raw == null || raw.isBlank()) ? null : raw.trim();
     }
 
     public static BulkSqlDialect detect(DataSource dataSource, String schema) {
