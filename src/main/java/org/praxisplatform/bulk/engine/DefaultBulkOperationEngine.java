@@ -180,7 +180,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         Objects.requireNonNull(request, "request");
         if (context.mode() != BulkMode.UNIFORM_UPDATE) {
             throw BulkExecutionException.invalid(
-                    "BULK_MODE_MISMATCH", "Operation context does not match UNIFORM_UPDATE.");
+                    "BULK_MODE_MISMATCH", "Operation context does not match UNIFORM_UPDATE.")
+                    .withMessageKey("praxis.bulk.protocol.mode.mismatch");
         }
         requireEnabledAndSupported(context, request.executionMode(), request);
         authorizationGuard.checkOperationAllowed(context);
@@ -220,7 +221,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         Objects.requireNonNull(request, "request");
         if (context.mode() != BulkMode.PER_ITEM_UPDATE) {
             throw BulkExecutionException.invalid(
-                    "BULK_MODE_MISMATCH", "Operation context does not match PER_ITEM_UPDATE.");
+                    "BULK_MODE_MISMATCH", "Operation context does not match PER_ITEM_UPDATE.")
+                    .withMessageKey("praxis.bulk.protocol.mode.mismatch");
         }
         requireEnabledAndSupported(context, request.executionMode(), request);
         authorizationGuard.checkOperationAllowed(context);
@@ -228,10 +230,12 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         @SuppressWarnings("unchecked")
         BulkResourceBinding<Object, Object> binding =
                 (BulkResourceBinding<Object, Object>) requireBinding(context.resourceKey());
-        if (request.items().size() > effectiveMaxTargets(context)) {
+        int maxTargets = effectiveMaxTargets(context);
+        if (request.items().size() > maxTargets) {
             throw BulkExecutionException.invalid(
                     "BULK_TARGET_LIMIT_EXCEEDED",
-                    "Requested targets exceed maximum limit of " + effectiveMaxTargets(context) + ".");
+                    "Requested targets exceed maximum limit of " + maxTargets + ".")
+                    .withMessageKey("praxis.bulk.protocol.target.limit.exceeded.max", maxTargets);
         }
         for (BulkItemChange<?> item : request.items()) {
             validateChangesAllowlist(binding.editableFields(), BulkMode.PER_ITEM_UPDATE, item.changes());
@@ -255,7 +259,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         Objects.requireNonNull(request, "request");
         if (context.mode() != BulkMode.DOMAIN_COMMAND) {
             throw BulkExecutionException.invalid(
-                    "BULK_MODE_MISMATCH", "Operation context does not match DOMAIN_COMMAND.");
+                    "BULK_MODE_MISMATCH", "Operation context does not match DOMAIN_COMMAND.")
+                    .withMessageKey("praxis.bulk.protocol.mode.mismatch");
         }
         requireEnabledAndSupported(context, request.executionMode(), request);
         authorizationGuard.checkOperationAllowed(context);
@@ -278,7 +283,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     : mapper.valueToTree(request.parameters());
         } catch (IllegalArgumentException ex) {
             throw BulkExecutionException.invalid(
-                    "BULK_PARAMETERS_INVALID", "Bulk command parameters could not be serialized.");
+                    "BULK_PARAMETERS_INVALID", "Bulk command parameters could not be serialized.")
+                    .withMessageKey("praxis.bulk.protocol.parameters.invalid");
         }
 
         return runEvaluation(
@@ -306,7 +312,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         Objects.requireNonNull(request, "request");
         if (context.mode() != BulkMode.BULK_CREATE) {
             throw BulkExecutionException.invalid(
-                    "BULK_MODE_MISMATCH", "Operation context does not match BULK_CREATE.");
+                    "BULK_MODE_MISMATCH", "Operation context does not match BULK_CREATE.")
+                    .withMessageKey("praxis.bulk.protocol.mode.mismatch");
         }
         requireEnabledAndSupported(context, request.executionMode(), request);
         authorizationGuard.checkOperationAllowed(context);
@@ -319,10 +326,12 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             throw BulkExecutionException.unavailable(
                     "No BulkDomainCreateAdapter registered for resourceKey: " + context.resourceKey());
         }
-        if (request.items().size() > effectiveMaxTargets(context)) {
+        int maxTargets = effectiveMaxTargets(context);
+        if (request.items().size() > maxTargets) {
             throw BulkExecutionException.invalid(
                     "BULK_TARGET_LIMIT_EXCEEDED",
-                    "Requested items exceed maximum limit of " + effectiveMaxTargets(context) + ".");
+                    "Requested items exceed maximum limit of " + maxTargets + ".")
+                    .withMessageKey("praxis.bulk.protocol.target.limit.exceeded.max", maxTargets);
         }
 
         return runEvaluation(
@@ -493,7 +502,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     || context.atomicity() != org.praxisplatform.uischema.action.ActionCollectionAtomicity.PER_ITEM) {
                 throw BulkExecutionException.invalid(
                         "BULK_SELECTION_MODE_UNSUPPORTED",
-                        "QUERY selection is only supported for UNIFORM_UPDATE with PER_ITEM atomicity.");
+                        "QUERY selection is only supported for UNIFORM_UPDATE with PER_ITEM atomicity.")
+                        .withMessageKey("praxis.bulk.protocol.selection.mode.unsupported");
             }
             F filter;
             if (selection.filter() instanceof JsonNode node) {
@@ -502,7 +512,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 } catch (BulkExecutionException ex) {
                     throw ex;
                 } catch (RuntimeException ex) {
-                    throw BulkExecutionException.invalid("BULK_FILTER_INVALID", "Bulk query filter is invalid.");
+                    throw BulkExecutionException.invalid("BULK_FILTER_INVALID", "Bulk query filter is invalid.")
+                            .withMessageKey("praxis.bulk.protocol.filter.invalid");
                 }
             } else {
                 filter = selection.filter();
@@ -524,7 +535,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             if (selected.size() > maxTargets) {
                 throw BulkExecutionException.invalid(
                         "BULK_TARGET_LIMIT_EXCEEDED",
-                        "Query matched more than " + maxTargets + " targets.");
+                        "Query matched more than " + maxTargets + " targets.")
+                        .withMessageKey("praxis.bulk.protocol.target.limit.exceeded.max", maxTargets);
             }
             Set<ID> seenQueryIds = new LinkedHashSet<>();
             for (ID domainId : selected) {
@@ -542,7 +554,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             if (selection.targets().size() > maxTargets) {
                 throw BulkExecutionException.invalid(
                         "BULK_TARGET_LIMIT_EXCEEDED",
-                        "Explicit selection exceeds maximum limit of " + maxTargets + ".");
+                        "Explicit selection exceeds maximum limit of " + maxTargets + ".")
+                        .withMessageKey("praxis.bulk.protocol.target.limit.exceeded.max", maxTargets);
             }
             List<ID> requestedIds = new ArrayList<>(selection.targets().size());
             Set<ID> seenExplicit = new HashSet<>();
@@ -558,7 +571,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     ID domainId = codec.decode(wire);
                     if (!seenExplicit.add(domainId)) {
                         throw BulkExecutionException.invalid(
-                                "BULK_TARGET_DUPLICATE", "Duplicate target identity in bulk selection.");
+                                "BULK_TARGET_DUPLICATE", "Duplicate target identity in bulk selection.")
+                                .withMessageKey("praxis.bulk.protocol.target.duplicate");
                     }
                     requestedIds.add(domainId);
                     Object encoded = codec.encode(domainId);
@@ -646,14 +660,16 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             if (item.expectedVersion() != null && item.expectedVersion().length() > 255) {
                 throw BulkExecutionException.invalid(
                         "BULK_VERSION_INVALID",
-                        "Target expectedVersion exceeds maximum length of 255 characters.");
+                        "Target expectedVersion exceeds maximum length of 255 characters.")
+                        .withMessageKey("praxis.bulk.protocol.version.invalid");
             }
             Object wire = toWireIdentity(codec, item.id());
             try {
                 ID domainId = codec.decode(wire);
                 if (!seenIds.add(domainId)) {
                     throw BulkExecutionException.invalid(
-                            "BULK_TARGET_DUPLICATE", "Duplicate target identity in bulk selection.");
+                            "BULK_TARGET_DUPLICATE", "Duplicate target identity in bulk selection.")
+                            .withMessageKey("praxis.bulk.protocol.target.duplicate");
                 }
                 requestedIds.add(domainId);
                 Object encoded = codec.encode(domainId);
@@ -743,7 +759,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             }
             if (!seenClientItemIds.add(clientItemId)) {
                 throw BulkExecutionException.invalid(
-                        "BULK_TARGET_DUPLICATE", "Duplicate clientItemId in bulk create request.");
+                        "BULK_TARGET_DUPLICATE", "Duplicate clientItemId in bulk create request.")
+                        .withMessageKey("praxis.bulk.protocol.target.duplicate");
             }
 
             JsonNode payloadNode;
@@ -819,13 +836,15 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             throw BulkExecutionException.unavailable("Bulk operation is disabled: " + context.operationId());
         }
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            throw BulkExecutionException.badRequest("BULK_IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required.");
+            throw BulkExecutionException.badRequest("BULK_IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required.")
+                    .withMessageKey("praxis.bulk.protocol.idempotency.key.required");
         }
         String trimmedIdempotencyKey = idempotencyKey.trim();
         if (trimmedIdempotencyKey.length() > 255) {
             throw BulkExecutionException.badRequest(
                     "BULK_IDEMPOTENCY_KEY_INVALID",
-                    "Idempotency-Key exceeds maximum length of 255 characters.");
+                    "Idempotency-Key exceeds maximum length of 255 characters.")
+                    .withMessageKey("praxis.bulk.protocol.idempotency.key.invalid");
         }
         authorizationGuard.checkOperationAllowed(context);
 
@@ -839,7 +858,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                     if (effectivePolicy == BulkApprovalPolicy.FOUR_EYES
                             && equalsNormalizedActor(existingProposal.actor(), context.actor())) {
                         throw BulkExecutionException.forbidden(
-                                "Four-eyes approval requires a confirming actor different from the proposal creator.");
+                                "Four-eyes approval requires a confirming actor different from the proposal creator.")
+                                .withMessageKey("praxis.bulk.protocol.forbidden.four.eyes");
                     }
                     authorizationGuard.checkConfirmAllowed(
                             context.tenantScope(),
@@ -856,7 +876,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                             || existingProposal.effectiveApprovalPolicy() != context.approvalPolicy())) {
                         throw BulkExecutionException.conflict(
                                 "BULK_PROPOSAL_CONTRACT_MISMATCH",
-                                "Bulk proposal mode, atomicity, or approvalPolicy no longer matches the active operation contract.");
+                                "Bulk proposal mode, atomicity, or approvalPolicy no longer matches the active operation contract.")
+                                .withMessageKey("praxis.bulk.protocol.proposal.contract.mismatch");
                     }
                 });
 
@@ -903,25 +924,34 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                         "BULK_IDEMPOTENCY_KEY_CONFLICT",
                         "Idempotency-Key already used for a different bulk proposal.",
                         metadata
-                );
+                ).withMessageKey("praxis.bulk.protocol.idempotency.key.conflict");
             }
             case ConfirmReservation.ConcurrencyLimitExceeded limit -> throw BulkExecutionException.tooManyRequests(
                     (limit.globalLimit() ? "Global" : "Tenant")
                             + " active bulk execution limit exceeded ("
                             + limit.activeCount() + "/" + limit.limit() + ")."
-            );
+            ).withMessageKey(
+                    limit.globalLimit()
+                            ? "praxis.bulk.protocol.concurrency.limit.global"
+                            : "praxis.bulk.protocol.concurrency.limit.tenant",
+                    limit.activeCount(),
+                    limit.limit());
             case ConfirmReservation.ProposalNotFound ignored -> throw BulkExecutionException.notFound(
-                    "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal was not found for this scope.");
+                    "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal was not found for this scope.")
+                    .withMessageKey("praxis.bulk.protocol.proposal.not.found");
             case ConfirmReservation.ProposalExpired expired -> {
                 safePurgeProposalPlans(proposalId);
                 throw BulkExecutionException.expired(
-                        "Bulk proposal expired at " + expired.expiredAt() + ".");
+                        "Bulk proposal expired at " + expired.expiredAt() + ".")
+                        .withMessageKey("praxis.bulk.protocol.proposal.expired.at", expired.expiredAt().toString());
             }
             case ConfirmReservation.ProposalBlocked ignored -> throw BulkExecutionException.conflict(
-                    "BULK_PROPOSAL_BLOCKED", "Blocked bulk proposals cannot be confirmed.");
+                    "BULK_PROPOSAL_BLOCKED", "Blocked bulk proposals cannot be confirmed.")
+                    .withMessageKey("praxis.bulk.protocol.proposal.blocked");
             case ConfirmReservation.ProposalAlreadyConsumed consumed -> throw BulkExecutionException.conflict(
                     "BULK_PROPOSAL_CONSUMED",
-                    "Bulk proposal was already consumed at " + consumed.consumedAt() + ".");
+                    "Bulk proposal was already consumed at " + consumed.consumedAt() + ".")
+                    .withMessageKey("praxis.bulk.protocol.proposal.consumed.at", consumed.consumedAt().toString());
             case ConfirmReservation.Reserved reserved -> executeReserved(context, reserved);
         };
     }
@@ -1031,7 +1061,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         String currentActor = tenantScopeResolver.currentActor();
         StoredBulkProposal proposal = proposalStore.findProposal(tenantScope, resourceKey, proposalId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
-                        "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found."));
+                        "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found.")
+                        .withMessageKey("praxis.bulk.protocol.proposal.not.found"));
         authorizationGuard.checkProposalReadAllowed(
                 tenantScope,
                 resourceKey,
@@ -1057,7 +1088,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         String currentActor = tenantScopeResolver.currentActor();
         StoredBulkProposal proposal = proposalStore.findProposal(tenantScope, resourceKey, proposalId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
-                        "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found."));
+                        "BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found.")
+                        .withMessageKey("praxis.bulk.protocol.proposal.not.found"));
         authorizationGuard.checkProposalReadAllowed(
                 tenantScope,
                 resourceKey,
@@ -1097,7 +1129,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         String currentActor = tenantScopeResolver.currentActor();
         StoredBulkExecution execution = executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
-                        "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
+                        "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found.")
+                        .withMessageKey("praxis.bulk.protocol.execution.not.found"));
         authorizationGuard.checkExecutionReadAllowed(
                 tenantScope,
                 resourceKey,
@@ -1120,7 +1153,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         String currentActor = tenantScopeResolver.currentActor();
         StoredBulkExecution execution = executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
-                        "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
+                        "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found.")
+                        .withMessageKey("praxis.bulk.protocol.execution.not.found"));
         String ownerActor = resolveProposalOwnerActor(execution);
         authorizationGuard.checkExecutionReadAllowed(
                 tenantScope, resourceKey, execution.operationId(), ownerActor, execution.actor(), currentActor);
@@ -1145,7 +1179,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         String currentActor = tenantScopeResolver.currentActor();
         StoredBulkExecution execution = executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .orElseThrow(() -> BulkExecutionException.notFound(
-                        "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
+                        "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found.")
+                        .withMessageKey("praxis.bulk.protocol.execution.not.found"));
         authorizationGuard.checkExecutionReadAllowed(
                 tenantScope,
                 resourceKey,
@@ -1171,7 +1206,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         return executionStore.findExecution(tenantScope, resourceKey, executionId)
                 .map(StoredBulkExecution::toPublicExecution)
                 .orElseThrow(() -> BulkExecutionException.notFound(
-                        "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found."));
+                        "BULK_EXECUTION_NOT_FOUND", "Bulk execution not found.")
+                        .withMessageKey("praxis.bulk.protocol.execution.not.found"));
     }
 
     private String resolveProposalOwnerActor(StoredBulkExecution execution) {
@@ -1232,14 +1268,16 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             if (serialized.length > maxBytes) {
                 throw BulkExecutionException.invalid(
                         "BULK_REQUEST_TOO_LARGE",
-                        "Bulk evaluation payload exceeds maximum bytes (" + maxBytes + ").");
+                        "Bulk evaluation payload exceeds maximum bytes (" + maxBytes + ").")
+                        .withMessageKey("praxis.bulk.protocol.request.too.large.max", maxBytes);
             }
         } catch (BulkExecutionException ex) {
             throw ex;
         } catch (Exception ex) {
             throw BulkExecutionException.invalid(
                     "BULK_PAYLOAD_INVALID",
-                    "Bulk evaluation payload could not be serialized.");
+                    "Bulk evaluation payload could not be serialized.")
+                    .withMessageKey("praxis.bulk.protocol.payload.invalid");
         }
     }
 
@@ -1267,7 +1305,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                         "A service required for bulk target selection is unavailable.", null, Map.of(), ex);
             }
             if (SECURITY_ACCESS_DENIED != null && findCauseOfType(ex, SECURITY_ACCESS_DENIED) != null) {
-                throw BulkExecutionException.forbidden("Not authorized to select targets for this bulk operation.");
+                throw BulkExecutionException.forbidden("Not authorized to select targets for this bulk operation.")
+                        .withMessageKey("praxis.bulk.protocol.forbidden");
             }
             PraxisRuleViolationException rules = findCauseOfType(ex, PraxisRuleViolationException.class);
             if (rules != null) {
@@ -1301,7 +1340,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             }
             throw BulkExecutionException.invalid(
                     "BULK_SELECTION_FAILED",
-                    "Bulk target selection failed.");
+                    "Bulk target selection failed.")
+                    .withMessageKey("praxis.bulk.protocol.selection.failed");
         }
     }
 
@@ -1342,7 +1382,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
                 .findFirst()
                 .orElseThrow(() -> BulkExecutionException.invalid(
                         "BULK_EXECUTION_MODE_UNSUPPORTED",
-                        "Execution mode is not supported by any configured BulkExecutor: " + executionMode));
+                        "Execution mode is not supported by any configured BulkExecutor: " + executionMode)
+                        .withMessageKey("praxis.bulk.protocol.execution.mode.unsupported"));
     }
 
     private BulkResourceBinding<?, ?> requireBinding(String resourceKey) {
@@ -1392,12 +1433,14 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
             if (!writable.contains(change.field())) {
                 throw BulkExecutionException.invalid(
                         "BULK_FIELD_NOT_EDITABLE",
-                        "Field '" + change.field() + "' is not editable in mode " + mode + ".");
+                        "Field '" + change.field() + "' is not editable in mode " + mode + ".")
+                        .withMessageKey("praxis.bulk.protocol.field.not.editable.named", change.field(), mode.name());
             }
             if (change.operator() == BulkChangeOperator.CLEAR && !clearable.contains(change.field())) {
                 throw BulkExecutionException.invalid(
                         "BULK_FIELD_NOT_CLEARABLE",
-                        "Field '" + change.field() + "' cannot be cleared in mode " + mode + ".");
+                        "Field '" + change.field() + "' cannot be cleared in mode " + mode + ".")
+                        .withMessageKey("praxis.bulk.protocol.field.not.clearable.named", change.field(), mode.name());
             }
         }
     }
@@ -1462,7 +1505,8 @@ public class DefaultBulkOperationEngine implements BulkOperationEngine {
         try {
             return UUID.fromString(raw.trim());
         } catch (RuntimeException ex) {
-            throw BulkExecutionException.badRequest("BULK_INVALID_UUID", "Invalid UUID for " + field + ".");
+            throw BulkExecutionException.badRequest("BULK_INVALID_UUID", "Invalid UUID for " + field + ".")
+                    .withMessageKey("praxis.bulk.protocol.invalid.uuid.field", field);
         }
     }
 

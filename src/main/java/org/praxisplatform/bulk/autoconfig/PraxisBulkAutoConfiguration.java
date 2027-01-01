@@ -317,7 +317,8 @@ public class PraxisBulkAutoConfiguration {
             String effectiveUrl = hasIsolatedBulkUrl
                     ? bulkUrl.trim()
                     : environment.getProperty("spring.datasource.url");
-            if (properties.getDialect() == null && !StringUtils.hasText(effectiveUrl)) {
+            if (!StringUtils.hasText(effectiveUrl)
+                    && (properties.getDialect() == null || properties.getDialect() == BulkSqlDialect.Vendor.H2)) {
                 effectiveUrl = extractConfiguredJdbcUrl(resolveBulkDataSource(beanFactory));
             }
             String effectiveSchema = resolveEffectiveSchema(properties, effectiveUrl, hasIsolatedBulkUrl);
@@ -878,7 +879,8 @@ public class PraxisBulkAutoConfiguration {
             if (trimmed.isEmpty() || trimmed.length() > 128) {
                 throw BulkExecutionException.badRequest(
                         "BULK_TENANT_SCOPE_INVALID",
-                        "Tenant scope header is invalid or exceeds 128 characters.");
+                        "Tenant scope header is invalid or exceeds 128 characters.")
+                        .withMessageKey("praxis.bulk.protocol.tenant.scope.invalid");
             }
             return trimmed;
         }

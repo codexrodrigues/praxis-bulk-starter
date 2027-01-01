@@ -30,15 +30,18 @@ public final class KeysetCursorCodec {
             byte[] decoded = Base64.getUrlDecoder().decode(cursor.trim());
             String text = new String(decoded, StandardCharsets.UTF_8);
             if (!text.startsWith(PREFIX)) {
-                throw BulkExecutionException.badRequest("BULK_INVALID_CURSOR", "Invalid pagination cursor.");
+                throw BulkExecutionException.badRequest("BULK_INVALID_CURSOR", "Invalid pagination cursor.")
+                        .withMessageKey("praxis.bulk.protocol.invalid.cursor");
             }
             int ordinal = Integer.parseInt(text.substring(PREFIX.length()));
             if (ordinal < 0) {
-                throw BulkExecutionException.badRequest("BULK_INVALID_CURSOR", "Invalid pagination cursor.");
+                throw BulkExecutionException.badRequest("BULK_INVALID_CURSOR", "Invalid pagination cursor.")
+                        .withMessageKey("praxis.bulk.protocol.invalid.cursor");
             }
             return ordinal;
         } catch (IllegalArgumentException ex) {
-            throw BulkExecutionException.badRequest("BULK_INVALID_CURSOR", "Invalid pagination cursor.");
+            throw BulkExecutionException.badRequest("BULK_INVALID_CURSOR", "Invalid pagination cursor.")
+                    .withMessageKey("praxis.bulk.protocol.invalid.cursor");
         }
     }
 }

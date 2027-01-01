@@ -536,12 +536,30 @@ class PraxisBulkI18nAndDiagnosticTranslatorTest {
             assertThat(conflict409.message().code()).isEqualTo("CUSTOM_CONFLICT");
             assertThat(conflict409.message().message()).isEqualTo("Regra de conflito específica.");
 
-            // ResponseStatusException preserves specific handling
+            // ResponseStatusException preserves specific 4xx handling
             var responseStatus = translator.translate(CONTEXT,
                     new ResponseStatusException(HttpStatus.NOT_FOUND, "Registro específico ausente."));
             assertThat(responseStatus.itemStatus()).isEqualTo(BulkItemStatus.INVALID);
             assertThat(responseStatus.message().category()).isEqualTo(ResourceCommandErrorCategory.NOT_FOUND);
             assertThat(responseStatus.message().message()).isEqualTo("Registro específico ausente.");
+
+            // ResponseStatusException 5xx != 503 sanitizes fail-closed
+            for (HttpStatus status : List.of(
+                    HttpStatus.INTERNAL_SERVER_ERROR,
+                    HttpStatus.BAD_GATEWAY,
+                    HttpStatus.GATEWAY_TIMEOUT
+            )) {
+                var status5xx = translator.translate(CONTEXT,
+                        new ResponseStatusException(status, "secret internal reason db.internal"));
+                assertThat(status5xx.itemStatus()).isEqualTo(BulkItemStatus.INVALID);
+                assertThat(status5xx.message().category()).isEqualTo(ResourceCommandErrorCategory.UNEXPECTED_SANITIZED);
+                assertThat(status5xx.message().code()).isEqualTo("BULK_UNEXPECTED_ERROR");
+                assertThat(status5xx.message().message())
+                        .isEqualTo("Ocorreu uma falha inesperada ao processar este item.")
+                        .doesNotContain("secret internal reason", "db.internal");
+                assertThat(status5xx.message().target()).isNull();
+                assertThat(status5xx.message().metadata()).isEmpty();
+            }
 
             // PraxisRuleViolationException preserves specific rule message
             var ruleViolation = translator.translate(CONTEXT, new PraxisRuleViolationException(List.of(
@@ -724,10 +742,11 @@ class PraxisBulkI18nAndDiagnosticTranslatorTest {
         ServletWebRequest req = new ServletWebRequest(http);
 
         try {
-            // 1. Canonical BULK_* codes localized in PT-BR
+            // 1. Starter-originated exceptions carrying messageKey localize in PT-BR (including four-eyes & parameterized)
             LocaleContextHolder.setLocale(PT_BR);
             var notFoundRes = handler.handleBulkExecutionException(
-                    BulkExecutionException.notFound("BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found."),
+                    BulkExecutionException.notFound("BULK_PROPOSAL_NOT_FOUND", "Bulk proposal not found.")
+                            .withMessageKey("praxis.bulk.protocol.proposal.not.found"),
                     req);
             assertThat(notFoundRes.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
             CustomProblemDetail notFoundProblem = notFoundRes.getBody().getErrors().getFirst();
@@ -735,24 +754,60 @@ class PraxisBulkI18nAndDiagnosticTranslatorTest {
             assertThat(notFoundProblem.getDetail()).isEqualTo("Proposta em lote não encontrada para este escopo.");
             assertThat(notFoundRes.getBody().getMessage()).isEqualTo("Proposta em lote não encontrada para este escopo.");
 
-            var unavailableRes = handler.handleBulkExecutionException(
-                    BulkExecutionException.unavailable("Internal service detail"),
+            var fourEyesRes = handler.handleBulkExecutionException(
+                    BulkExecutionException.forbidden(
+                                    "Four-eyes approval requires a confirming actor different from the proposal creator.")
+                            .withMessageKey("praxis.bulk.protocol.forbidden.four.eyes"),
                     req);
-            assertThat(unavailableRes.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-            assertThat(unavailableRes.getBody().getErrors().getFirst().getCode()).isEqualTo("BULK_UNAVAILABLE");
-            assertThat(unavailableRes.getBody().getErrors().getFirst().getDetail())
-                    .isEqualTo("O serviço de execução em lote está indisponível.")
-                    .doesNotContain("Internal service detail");
+            assertThat(fourEyesRes.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+            assertThat(fourEyesRes.getBody().getErrors().getFirst().getDetail())
+                    .isEqualTo("A aprovação em quatro olhos exige um aprovador diferente do criador da proposta.");
 
-            // 2. Canonical BULK_* codes localized in EN
+            var limitRes = handler.handleBulkExecutionException(
+                    BulkExecutionException.invalid("BULK_TARGET_LIMIT_EXCEEDED", "Requested targets exceed maximum limit of 50.")
+                            .withMessageKey("praxis.bulk.protocol.target.limit.exceeded.max", 50),
+                    req);
+            assertThat(limitRes.getBody().getErrors().getFirst().getDetail())
+                    .isEqualTo("A quantidade de alvos solicitados excede o limite máximo de 50.");
+
+            var fieldRes = handler.handleBulkExecutionException(
+                    BulkExecutionException.invalid("BULK_FIELD_NOT_EDITABLE", "Field 'salary' is not editable in mode UNIFORM_UPDATE.")
+                            .withMessageKey("praxis.bulk.protocol.field.not.editable.named", "salary", "UNIFORM_UPDATE"),
+                    req);
+            assertThat(fieldRes.getBody().getErrors().getFirst().getDetail())
+                    .isEqualTo("O campo 'salary' não é editável no modo UNIFORM_UPDATE.");
+
+            // Blank message on canonical BULK_* code without messageKey falls back to PROTOCOL_MESSAGE_KEYS
+            var blankNotFoundRes = handler.handleBulkExecutionException(
+                    BulkExecutionException.notFound("BULK_PROPOSAL_NOT_FOUND", ""),
+                    req);
+            assertThat(blankNotFoundRes.getBody().getErrors().getFirst().getDetail())
+                    .isEqualTo("Proposta em lote não encontrada para este escopo.");
+
+            // 2. Explicit 4xx host/domain messages without messageKey are preserved verbatim (never clobbered)
+            var hostForbiddenRes = handler.handleBulkExecutionException(
+                    BulkExecutionException.forbidden("Apenas gestores de departamento podem aprovar."),
+                    req);
+            assertThat(hostForbiddenRes.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+            assertThat(hostForbiddenRes.getBody().getErrors().getFirst().getDetail())
+                    .isEqualTo("Apenas gestores de departamento podem aprovar.");
+
+            var hostTargetInvalidRes = handler.handleBulkExecutionException(
+                    BulkExecutionException.invalid("BULK_TARGET_INVALID", "Documento inválido."),
+                    req);
+            assertThat(hostTargetInvalidRes.getBody().getErrors().getFirst().getDetail())
+                    .isEqualTo("Documento inválido.");
+
+            // 3. EN localization via messageKey
             LocaleContextHolder.setLocale(Locale.ENGLISH);
             var forbiddenRes = handler.handleBulkExecutionException(
-                    BulkExecutionException.forbidden("Not authorized"),
+                    BulkExecutionException.forbidden("Not authorized")
+                            .withMessageKey("praxis.bulk.protocol.forbidden"),
                     req);
             assertThat(forbiddenRes.getBody().getErrors().getFirst().getDetail())
                     .isEqualTo("Not authorized to perform this bulk operation.");
 
-            // 3. BULK_RULE_VIOLATION and custom non-BULK_* codes preserve their domain messages
+            // 4. BULK_RULE_VIOLATION and custom non-BULK_* codes preserve their domain messages
             var ruleRes = handler.handleBulkExecutionException(
                     new BulkExecutionException(HttpStatus.UNPROCESSABLE_ENTITY, "BULK_RULE_VIOLATION", "Regra específica"),
                     req);
@@ -763,8 +818,38 @@ class PraxisBulkI18nAndDiagnosticTranslatorTest {
                     req);
             assertThat(customRes.getBody().getErrors().getFirst().getDetail()).isEqualTo("Mensagem de domínio");
 
-            // 4. 5xx != 503 sanitizes fail-closed: forces code, type, target=null, omits metadata, localizes message
+            // 5. 503 (both canonical and custom errorCode) sanitizes fail-closed: target=null, omits metadata, localizes message
             LocaleContextHolder.setLocale(PT_BR);
+            var unavailableRes = handler.handleBulkExecutionException(
+                    BulkExecutionException.unavailable("Internal service detail"),
+                    req);
+            assertThat(unavailableRes.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            assertThat(unavailableRes.getBody().getErrors().getFirst().getCode()).isEqualTo("BULK_UNAVAILABLE");
+            assertThat(unavailableRes.getBody().getErrors().getFirst().getDetail())
+                    .isEqualTo("O serviço de execução em lote está indisponível.")
+                    .doesNotContain("Internal service detail");
+
+            var custom503Res = handler.handleBulkExecutionException(
+                    new BulkExecutionException(
+                            HttpStatus.SERVICE_UNAVAILABLE,
+                            "UPSTREAM_AUTHZ_DOWN",
+                            "internal host detail",
+                            "target:7",
+                            Map.of("host", "db.internal"),
+                            null),
+                    req);
+            assertThat(custom503Res.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            CustomProblemDetail problem503 = custom503Res.getBody().getErrors().getFirst();
+            assertThat(problem503.getCode()).isEqualTo("UPSTREAM_AUTHZ_DOWN");
+            assertThat(problem503.getTarget()).isNull();
+            assertThat(problem503.getDetail())
+                    .isEqualTo("O serviço de execução em lote está indisponível.")
+                    .doesNotContain("internal host detail", "db.internal");
+            assertThat(problem503.getProperties())
+                    .containsEntry("correlationId", "corr-handler-1")
+                    .doesNotContainKey("host");
+
+            // 6. 5xx != 503 sanitizes fail-closed: forces code, type, target=null, omits metadata, localizes message
             var serverErrRes = handler.handleBulkExecutionException(
                     new BulkExecutionException(
                             HttpStatus.INTERNAL_SERVER_ERROR,

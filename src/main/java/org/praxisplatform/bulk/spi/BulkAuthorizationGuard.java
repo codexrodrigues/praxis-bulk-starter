@@ -22,7 +22,8 @@ public interface BulkAuthorizationGuard {
     default void checkOperationAllowed(BulkOperationContext context) {
         if (!isOperationEnabled(context.resourceKey(), context.operationId())) {
             throw BulkExecutionException.forbidden(
-                    "Bulk operation is not enabled for the current context: " + context.operationId());
+                    "Bulk operation is not enabled for the current context: " + context.operationId())
+                    .withMessageKey("praxis.bulk.protocol.forbidden");
         }
     }
 
@@ -38,7 +39,8 @@ public interface BulkAuthorizationGuard {
     ) {
         if (!sameActor(ownerActor, currentActor)) {
             throw BulkExecutionException.forbidden(
-                    "Requester is not authorized to access this bulk resource.");
+                    "Requester is not authorized to access this bulk resource.")
+                    .withMessageKey("praxis.bulk.protocol.forbidden");
         }
     }
 
@@ -184,7 +186,8 @@ public interface BulkAuthorizationGuard {
             String normalizedCurrent = normalizeActor(currentActor);
             if (normalizedOwner == null || normalizedCurrent == null || normalizedOwner.equals(normalizedCurrent)) {
                 throw BulkExecutionException.forbidden(
-                        "Four-eyes approval requires a confirming actor different from the proposal creator.");
+                        "Four-eyes approval requires a confirming actor different from the proposal creator.")
+                        .withMessageKey("praxis.bulk.protocol.forbidden.four.eyes");
             }
             checkConfirmAllowed(tenantScope, resourceKey, operationId, normalizedCurrent, normalizedCurrent);
             return;

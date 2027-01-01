@@ -234,7 +234,8 @@ final class BulkControllerSupport {
             return 0;
         }
         if (size < 1) {
-            throw BulkExecutionException.badRequest("BULK_INVALID_PAGE_SIZE", "Page size must be at least 1.");
+            throw BulkExecutionException.badRequest("BULK_INVALID_PAGE_SIZE", "Page size must be at least 1.")
+                    .withMessageKey("praxis.bulk.protocol.invalid.page.size");
         }
         return size;
     }
@@ -719,7 +720,8 @@ final class BulkControllerSupport {
             if (contentLength > maxBytes) {
                 throw BulkExecutionException.invalid(
                         "BULK_REQUEST_TOO_LARGE",
-                        "Bulk evaluation payload exceeds maximum bytes (" + maxBytes + ").");
+                        "Bulk evaluation payload exceeds maximum bytes (" + maxBytes + ").")
+                        .withMessageKey("praxis.bulk.protocol.request.too.large.max", maxBytes);
             }
         }
     }

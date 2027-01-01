@@ -348,7 +348,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.PERMISSION,
                             ex.errorCode(),
-                            nonBlank(ex.getMessage(), messageResolver.resolve(
+                            resolveBulkExecutionMessage(ex, messageResolver.resolve(
                                     "praxis.bulk.error.target.denied", "Target is denied.")),
                             null,
                             Map.of()
@@ -361,7 +361,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                     new ResourceCommandMessage(
                             ResourceCommandErrorCategory.NOT_FOUND,
                             ex.errorCode(),
-                            nonBlank(ex.getMessage(), messageResolver.resolve(
+                            resolveBulkExecutionMessage(ex, messageResolver.resolve(
                                     "praxis.bulk.error.target.not.found", "Target resource was not found.")),
                             null,
                             Map.of()
@@ -376,7 +376,7 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                                     ? ResourceCommandErrorCategory.PRECONDITION
                                     : ResourceCommandErrorCategory.CONFLICT_DEPENDENCY,
                             ex.errorCode(),
-                            nonBlank(ex.getMessage(), messageResolver.resolve(
+                            resolveBulkExecutionMessage(ex, messageResolver.resolve(
                                     "praxis.bulk.error.target.conflict", "Target conflict.")),
                             null,
                             Map.of()
@@ -388,12 +388,20 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
                 new ResourceCommandMessage(
                         ResourceCommandErrorCategory.VALIDATION,
                         ex.errorCode(),
-                        nonBlank(ex.getMessage(), messageResolver.resolve(
+                        resolveBulkExecutionMessage(ex, messageResolver.resolve(
                                 "praxis.bulk.error.target.validation.failed", "Target validation failed.")),
                         null,
                         Map.of()
                 )
         );
+    }
+
+    private String resolveBulkExecutionMessage(BulkExecutionException ex, String fallback) {
+        String base = nonBlank(ex.getMessage(), fallback);
+        if (ex.messageKey() != null) {
+            return messageResolver.resolve(ex.messageKey(), ex.messageArgs(), base);
+        }
+        return base;
     }
 
     private TranslatedFailure translateRuleViolation(PraxisRuleViolationException rules) {
@@ -440,6 +448,20 @@ public class DefaultBulkDiagnosticTranslator implements BulkDiagnosticTranslator
 
     private TranslatedFailure translateResponseStatus(ResponseStatusException ex) {
         int code = ex.getStatusCode().value();
+        if (code >= 500 && code != 503) {
+            return new TranslatedFailure(
+                    BulkItemStatus.INVALID,
+                    new ResourceCommandMessage(
+                            ResourceCommandErrorCategory.UNEXPECTED_SANITIZED,
+                            "BULK_UNEXPECTED_ERROR",
+                            messageResolver.resolve(
+                                    "praxis.bulk.error.target.unexpected",
+                                    "Target could not be processed."),
+                            null,
+                            Map.of()
+                    )
+            );
+        }
         String message = nonBlank(ex.getReason(), messageResolver.resolve(
                 "praxis.bulk.error.target.rejected",
                 "Target request was rejected."));

@@ -153,8 +153,6 @@ public class BulkDataSourceIsolationAutoConfiguration {
     );
     private static final Pattern PG_SCHEMA_HINT =
             Pattern.compile("(?:^|[?&])currentSchema=([^&;#]+)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern H2_SCHEMA_HINT =
-            Pattern.compile(";SCHEMA=([^;&?#]+)", Pattern.CASE_INSENSITIVE);
 
     private static void markNonBulkPrimary(
             ConfigurableListableBeanFactory beanFactory,
@@ -252,11 +250,7 @@ public class BulkDataSourceIsolationAutoConfiguration {
             int comma = decoded.indexOf(',');
             return comma >= 0 ? trimToNull(decoded.substring(0, comma)) : decoded;
         }
-        Matcher h2 = H2_SCHEMA_HINT.matcher(jdbcUrl);
-        if (h2.find()) {
-            return trimToNull(h2.group(1));
-        }
-        return null;
+        return BulkSqlDialect.extractH2SchemaHint(jdbcUrl);
     }
 
     private static String normalizeSchema(String schema) {

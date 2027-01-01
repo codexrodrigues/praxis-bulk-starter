@@ -1748,7 +1748,7 @@ class DefaultBulkOperationEngineUnitTest {
             }
             @Override public void recordItemResult(UUID executionId, org.praxisplatform.bulk.model.StoredBulkExecutionItem item) {
                 if (calls.incrementAndGet() == 2) {
-                    baseCrashStore.reconcileExpiredLeases(Instant.now().plusSeconds(300), Instant.now().plusSeconds(300), 10);
+                    baseCrashStore.reconcileExpiredLeases(Instant.now().plusSeconds(301), Instant.now().plusSeconds(301), 10);
                     throw new IllegalStateException("Simulated post-commit crash after external lease reconciliation");
                 }
                 baseCrashStore.recordItemResult(executionId, item);

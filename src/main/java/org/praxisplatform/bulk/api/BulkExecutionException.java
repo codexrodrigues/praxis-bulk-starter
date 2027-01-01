@@ -2,15 +2,20 @@ package org.praxisplatform.bulk.api;
 
 import java.util.Map;
 import java.util.Objects;
+import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpStatus;
 
 /** Typed protocol/execution exception translated to canonical HTTP error responses. */
 public class BulkExecutionException extends RuntimeException {
 
+    private static final Object[] EMPTY_ARGS = new Object[0];
+
     private final HttpStatus status;
     private final String errorCode;
     private final String target;
     private final Map<String, Object> metadata;
+    private final @Nullable String messageKey;
+    private final Object[] messageArgs;
 
     public BulkExecutionException(
             HttpStatus status,
@@ -20,21 +25,47 @@ public class BulkExecutionException extends RuntimeException {
             Map<String, Object> metadata,
             Throwable cause
     ) {
+        this(status, errorCode, message, target, metadata, cause, null, EMPTY_ARGS);
+    }
+
+    public BulkExecutionException(
+            HttpStatus status,
+            String errorCode,
+            String message,
+            String target,
+            Map<String, Object> metadata,
+            Throwable cause,
+            @Nullable String messageKey,
+            @Nullable Object[] messageArgs
+    ) {
         super(message, cause);
         this.status = Objects.requireNonNull(status, "status is required");
         this.errorCode = (errorCode == null || errorCode.isBlank()) ? "BULK_ERROR" : errorCode.trim();
         this.target = (target == null || target.isBlank()) ? null : target.trim();
         this.metadata = metadata == null ? Map.of() : Map.copyOf(metadata);
+        this.messageKey = (messageKey == null || messageKey.isBlank()) ? null : messageKey.trim();
+        this.messageArgs = (messageArgs == null || messageArgs.length == 0) ? EMPTY_ARGS : messageArgs.clone();
     }
 
     public BulkExecutionException(HttpStatus status, String errorCode, String message) {
-        this(status, errorCode, message, null, Map.of(), null);
+        this(status, errorCode, message, null, Map.of(), null, null, EMPTY_ARGS);
     }
 
     public HttpStatus status() { return status; }
     public String errorCode() { return errorCode; }
     public String target() { return target; }
     public Map<String, Object> metadata() { return metadata; }
+    public @Nullable String messageKey() { return messageKey; }
+    public Object[] messageArgs() { return messageArgs.length == 0 ? EMPTY_ARGS : messageArgs.clone(); }
+
+    /**
+     * Returns an immutable copy carrying an explicit i18n message key and optional arguments,
+     * preserving the existing fallback message, status, code, target, metadata, and cause.
+     */
+    public BulkExecutionException withMessageKey(@Nullable String messageKey, Object... messageArgs) {
+        return new BulkExecutionException(
+                status, errorCode, getMessage(), target, metadata, getCause(), messageKey, messageArgs);
+    }
 
     public static BulkExecutionException disabled() {
         return new BulkExecutionException(

@@ -98,7 +98,13 @@ public final class BulkSqlDialect {
         return new BulkSqlDialect(vendor, effectiveSchema);
     }
 
-    private static String extractH2SchemaHint(String jdbcUrl) {
+    /**
+     * Extracts the schema specified via an H2 {@code ;SCHEMA=...} JDBC URL parameter, if present.
+     *
+     * @param jdbcUrl JDBC URL (nullable)
+     * @return trimmed schema name, or {@code null} when absent or blank
+     */
+    public static String extractH2SchemaHint(String jdbcUrl) {
         if (jdbcUrl == null || jdbcUrl.isBlank()) {
             return null;
         }

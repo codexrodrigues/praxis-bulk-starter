@@ -87,13 +87,19 @@ public class BulkExceptionHandler {
     ) {
         HttpStatus status = ex.status();
         boolean unexpected5xx = status.is5xxServerError() && status != HttpStatus.SERVICE_UNAVAILABLE;
+        boolean serviceUnavailable503 = status == HttpStatus.SERVICE_UNAVAILABLE;
+        boolean sanitize5xx = unexpected5xx || serviceUnavailable503;
         String effectiveCode = unexpected5xx ? "BULK_UNEXPECTED_ERROR" : ex.errorCode();
-        String effectiveTarget = unexpected5xx ? null : ex.target();
+        String effectiveTarget = sanitize5xx ? null : ex.target();
         String message = unexpected5xx
                 ? messageResolver.resolve(
                         "praxis.bulk.protocol.unexpected",
                         "Unexpected error while processing bulk request.")
-                : resolveMessage(effectiveCode, status, ex.getMessage());
+                : (serviceUnavailable503
+                        ? messageResolver.resolve(
+                                "praxis.bulk.protocol.unavailable",
+                                "Bulk execution service is unavailable.")
+                        : resolveMessage(ex, effectiveCode, status));
 
         CustomProblemDetail problem = new CustomProblemDetail(message);
         problem.setDetail(message);
@@ -103,7 +109,7 @@ public class BulkExceptionHandler {
         problem.setCode(effectiveCode);
         problem.setTarget(effectiveTarget);
         problem.setCategory(mapCategory(status));
-        if (!unexpected5xx) {
+        if (!sanitize5xx) {
             ex.metadata().forEach((key, value) -> {
                 if (key != null && !RESERVED_PROBLEM_KEYS.contains(key)) {
                     problem.setProperty(key, value);
@@ -135,15 +141,22 @@ public class BulkExceptionHandler {
         return builder.body(RestApiResponse.failure(message, List.of(problem)));
     }
 
-    private String resolveMessage(String errorCode, HttpStatus status, String rawMessage) {
+    private String resolveMessage(BulkExecutionException ex, String errorCode, HttpStatus status) {
+        String rawMessage = ex.getMessage();
         String fallback = (rawMessage == null || rawMessage.isBlank())
                 ? status.getReasonPhrase()
                 : rawMessage;
-        String messageKey = PROTOCOL_MESSAGE_KEYS.get(errorCode);
-        if (messageKey == null) {
-            return fallback;
+        if (ex.messageKey() != null) {
+            return messageResolver.resolve(ex.messageKey(), ex.messageArgs(), fallback);
         }
-        return messageResolver.resolve(messageKey, fallback);
+        if (rawMessage == null || rawMessage.isBlank()) {
+            String messageKey = PROTOCOL_MESSAGE_KEYS.get(errorCode);
+            if (messageKey != null) {
+                return messageResolver.resolve(messageKey, status.getReasonPhrase());
+            }
+            return status.getReasonPhrase();
+        }
+        return rawMessage;
     }
 
     private static String sanitizeCorrelationId(String header) {

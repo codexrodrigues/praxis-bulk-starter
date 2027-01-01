@@ -308,6 +308,23 @@ class PraxisBulkLazyAndDialectAutoConfigurationTest {
                     assertThat(dialect.table("praxis_bulk_proposal")).isEqualTo("custom_h2.praxis_bulk_proposal");
                 });
 
+        // 3b. Explicit praxis.bulk.dialect=H2 + schema=custom_h2 + DataSource bean with ;SCHEMA=custom_h2 (no spring.datasource.url)
+        runner.withBean("dataSource", DataSource.class,
+                        () -> new DriverManagerDataSource(
+                                "jdbc:h2:mem:bean_hinted;DB_CLOSE_DELAY=-1;SCHEMA=custom_h2", "sa", ""))
+                .withPropertyValues(
+                        "praxis.bulk.dialect=H2",
+                        "praxis.bulk.schema=custom_h2",
+                        "praxis.bulk.store=jdbc"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    BulkSqlDialect dialect = context.getBean(BulkSqlDialect.class);
+                    assertThat(dialect.vendor()).isEqualTo(BulkSqlDialect.Vendor.H2);
+                    assertThat(dialect.schema()).isEqualTo("custom_h2");
+                    assertThat(dialect.table("praxis_bulk_proposal")).isEqualTo("custom_h2.praxis_bulk_proposal");
+                });
+
         // 4. PostgreSQL preserves praxis_bulk
         AtomicInteger pgAttempts = new AtomicInteger();
         runner.withBean("dataSource", DataSource.class, () -> failingRoutingDataSource(pgAttempts))

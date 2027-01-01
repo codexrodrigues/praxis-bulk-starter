@@ -12,10 +12,12 @@ import org.springframework.context.support.ResourceBundleMessageSource;
  * Thread-safe message resolver backing native localization of bulk proposals, executions, and
  * diagnostic failures.
  *
- * <p>Reads the active request locale from {@link LocaleContextHolder#getLocaleContext()} (never
- * {@link LocaleContextHolder#getLocale()}, which silently falls back to the JVM default locale)
- * and falls back explicitly to {@code defaultLocale} ({@code praxis.bulk.i18n.default-locale},
- * defaulting to {@link Locale#ENGLISH}).</p>
+ * <p>In {@link LocaleMode#REQUEST} (the default), reads the active request locale from
+ * {@link LocaleContextHolder#getLocaleContext()} (never {@link LocaleContextHolder#getLocale()},
+ * which silently falls back to the JVM default locale) and falls back explicitly to
+ * {@code defaultLocale} ({@code praxis.bulk.i18n.default-locale}, defaulting to
+ * {@link Locale#ENGLISH}). In {@link LocaleMode#FIXED}, always resolves messages using
+ * {@code defaultLocale}, ignoring request {@link LocaleContext} and JVM default locale.</p>
  */
 public final class BulkMessageResolver {
 
